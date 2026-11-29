@@ -60,21 +60,45 @@ class Worker {
     void verify_layers() const {
         require(!outside_ && std::count(seen_.begin(), seen_.end(), uint8_t{1}) == end() - begin(), "Expert callbacks did not cover exactly this worker's layers");
     }
-    std::vector<int32_t> read_prompt(uint32_t& generate) const {
-        std::string line, verb, count, sampling, ids, extra;
-        require(static_cast<bool>(std::getline(std::cin, line)), "Missing SHM generation request");
-        std::istringstream input(line);
-        require((input >> verb >> count >> sampling >> ids) && !(input >> extra) && verb == "GEN" && sampling == "temperature=0", "Expected GEN <length> temperature=0 <id,id,...>");
-        generate = number(count);
-        std::vector<int32_t> prompt;
+    struct StopPolicy {
+        uint32_t budget = 0;
+        int32_t close_think = -1;
+        std::vector<int32_t> eos;
+    };
+    std::vector<int32_t> read_ids(const std::string& ids) const {
+        std::vector<int32_t> tokens;
         for (size_t start = 0;;) {
             const size_t comma = ids.find(',', start);
             const auto token = number(ids.substr(start, comma - start));
-            require(token < vocab_ && prompt.size() < context_, "Invalid prompt token or length");
-            prompt.push_back(static_cast<int32_t>(token));
-            if (comma == std::string::npos) break;
+            require(token < vocab_ && tokens.size() < context_, "Invalid token or list length");
+            tokens.push_back(static_cast<int32_t>(token));
+            if (comma == std::string::npos) return tokens;
             start = comma + 1;
         }
+    }
+    std::vector<int32_t> read_prompt(uint32_t& generate, StopPolicy* stop = nullptr) const {
+        std::string line, verb, count, sampling, ids;
+        require(static_cast<bool>(std::getline(std::cin, line)), "Missing SHM generation request");
+        std::istringstream input(line);
+        require((input >> verb >> count >> sampling >> ids) && verb == "GEN" && sampling == "temperature=0",
+                "Expected GEN <length> temperature=0 [hold=N:ID] [eos=ID,...] <id,id,...>");
+        generate = number(count);
+        if (stop && ids.compare(0, 5, "hold=") == 0) {
+            const auto colon = ids.find(':', 5);
+            require(colon != std::string::npos, "Expected hold=N:ID");
+            stop->budget = number(ids.substr(5, colon - 5));
+            const auto token = number(ids.substr(colon + 1));
+            require(stop->budget > 0 && stop->budget < generate && token < vocab_, "Invalid thinking budget or closing token");
+            stop->close_think = static_cast<int32_t>(token);
+            require(static_cast<bool>(input >> ids), "Missing prompt after hold");
+        }
+        if (stop && ids.compare(0, 4, "eos=") == 0) {
+            stop->eos = read_ids(ids.substr(4));
+            require(static_cast<bool>(input >> ids), "Missing prompt after eos");
+        }
+        std::string extra;
+        require(!(input >> extra), "Unexpected fields after the prompt");
+        auto prompt = read_ids(ids);
         require(generate > 0 && generate <= context_ - prompt.size() + 1, "Request exceeds the worker context");
         return prompt;
     }
@@ -92,8 +116,11 @@ class Worker {
     bool valid_id(int32_t id) const { return id >= 0 && static_cast<uint32_t>(id) < vocab_; }
     template<class Step> void lead(Step& step) {
         uint32_t generate = 0;
-        const auto prompt = read_prompt(generate);
+        StopPolicy stop;
+        const auto prompt = read_prompt(generate, &stop);
         int32_t picked = -1;
+        uint32_t generated = 0, thought = 0;
+        bool thinking = stop.budget != 0, forced = false, eos = false;
         const auto positions = prompt.size() + generate - 1;
         for (; steps_ < positions; ++steps_) {
             const int32_t token = steps_ < prompt.size() ? prompt[steps_] : picked;
@@ -102,8 +129,23 @@ class Worker {
             tx_.send(request, host_);
             check_reply(request, rx_.receive(&picked, sizeof(picked)));
             require(picked >= 0 && static_cast<uint32_t>(picked) < vocab_, "Tail returned an invalid token ID");
-            if (steps_ + 1 >= prompt.size()) { std::printf("T %d\n", picked); std::fflush(stdout); }
+            if (steps_ + 1 < prompt.size()) continue;
+            if (thinking && thought == stop.budget && picked != stop.close_think) {
+                picked = stop.close_think;
+                forced = true;
+            }
+            eos = std::find(stop.eos.begin(), stop.eos.end(), picked) != stop.eos.end();
+            if (thinking) {
+                thinking = picked != stop.close_think && !eos;
+                if (thinking) ++thought;
+            }
+            ++generated;
+            std::printf("T %d\n", picked);
+            std::fflush(stdout);
+            if (eos) { ++steps_; break; }
         }
+        if (stop.budget || !stop.eos.empty())
+            std::printf("SHM_GENERATION %u %u %u %s\n", generated, thought, unsigned(forced), eos ? "eos" : "length");
         finish_head();
     }
     template<class Step> void follow(Step& step) {

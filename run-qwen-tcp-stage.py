@@ -150,15 +150,34 @@ def worker_args(options, reference):
 
 
 def run_stage(options):
-    reference = read_json(options.reference)
-    expected_arm = reference.get('expected_arm', 'unsplit')
-    if expected_arm not in ('unsplit', 'lan_serial'):
-        raise RuntimeError('Expected a token reference from an unsplit or serial TCP run')
-    expected = reference['arms'][expected_arm]['tokens']
+    reference = read_json(options.workload or options.reference)
+    expected_arm = None
+    expected = None
     prompt = reference['prompt_ids']
     count = reference['requested_tokens']
-    if reference['status'] != 'match' or reference['version'] != '0.1.69' or count != len(expected) or count < 2:
-        raise RuntimeError('Use a v0.2.22 reference with a complete list of greedy output tokens')
+    control = ''
+    if reference['version'] != '0.1.69' or type(count) is not int or count < 2:
+        raise RuntimeError('Use a v0.2.22 request with at least two output tokens')
+    if options.workload:
+        eos = reference['eos_ids']
+        if not eos or any(type(token) is not int or token < 0 for token in eos):
+            raise RuntimeError('A workload needs an array of EOS token IDs')
+        budget = reference.get('reasoning_budget_tokens', 0)
+        if type(budget) is not int or not 0 <= budget < count:
+            raise RuntimeError('Invalid workload reasoning budget')
+        if budget:
+            closing_token = reference['reasoning_close_token']
+            if type(closing_token) is not int or closing_token < 0:
+                raise RuntimeError('Invalid closing token for the reasoning budget')
+            control += f'hold={budget}:{closing_token} '
+        control += 'eos=' + ','.join(map(str, eos)) + ' '
+    else:
+        expected_arm = reference.get('expected_arm', 'unsplit')
+        if expected_arm not in ('unsplit', 'lan_serial'):
+            raise RuntimeError('Expected a token reference from an unsplit or serial TCP run')
+        expected = reference['arms'][expected_arm]['tokens']
+        if reference['status'] != 'match' or count != len(expected):
+            raise RuntimeError('Use a reference with a complete list of greedy output tokens')
     args = worker_args(options, reference)
     head = options.role == 'head'
     begin, end = (0, options.cut) if head else (options.cut, LAYERS)
@@ -187,13 +206,19 @@ def run_stage(options):
     folder = options.output_dir / options.run_id / options.role
     folder.mkdir(parents=True)
     status = StageStatus(options, [begin, end])
-    status.update('starting', requested_tokens=count if head else None)
+    status.update('starting', requested_tokens=count if head else None, prompt_tokens=len(prompt),
+                  context_tokens=int(args[args.index('--max-context') + 1]),
+                  reasoning_budget_tokens=reference.get('reasoning_budget_tokens', 0) if options.workload else 0)
     with options.engine.open('rb') as binary, options.profile.open('rb') as profile:
         report = {'status': 'running', 'run_id': options.run_id, 'role': options.role, 'host': socket.gethostname(),
                   'gpu': device, 'model_revision': reference['model_revision'],
                   'engine_sha256': hashlib.file_digest(binary, 'sha256').hexdigest(),
                   'profile_sha256': hashlib.file_digest(profile, 'sha256').hexdigest(), 'worker_args': args,
-                  'layer_range': [begin, end], 'spec_width': options.spec_width, 'reference_arm': expected_arm}
+                  'layer_range': [begin, end], 'spec_width': options.spec_width, 'reference_arm': expected_arm,
+                  'prompt_tokens': len(prompt), 'requested_tokens': count}
+    if options.workload:
+        report.update(reasoning_effort=reference.get('reasoning_effort'),
+                      reasoning_budget_tokens=reference.get('reasoning_budget_tokens', 0))
     bridge = worker = None
     try:
         operation = 'tcp-connect' if head else 'tcp-listen'
@@ -213,15 +238,15 @@ def run_stage(options):
                 own_gpu, own_ram, ram_bytes = map(int, inventory.groups())
                 status.data.update(expert_gpu_slots=own_gpu, expert_ram_slots=own_ram, expert_ram_bytes=ram_bytes)
                 break
-        status.update('running' if head else 'ready')
+        status.update('prefilling' if head else 'ready')
         tokens, elapsed = [], []
         if head:
             token_ids = ','.join(map(str, prompt))
             started_at = time.perf_counter()
-            worker.process.stdin.write(f'GEN {count} temperature=0 {token_ids}\n')
+            worker.process.stdin.write(f'GEN {count} temperature=0 {control}{token_ids}\n')
             worker.process.stdin.close()
-        done = f'SHM_DONE {options.role} {pid} {begin} {end} {end - begin} {steps} {steps * ROW_BYTES}'
-        deadline = time.perf_counter() + (300 if head else 600)
+        done_pattern = rf'SHM_DONE {options.role} {pid} {begin} {end} {end - begin} (\d+) (\d+)'
+        deadline = time.perf_counter() + (options.request_timeout or (300 if head else 600))
         while True:
             received_at, line = worker.next_line(deadline, bridge)
             match = re.fullmatch(r'T (\d+)', line)
@@ -232,10 +257,20 @@ def run_stage(options):
                 status.update('decoding' if len(tokens) == 1 else None, generated_tokens=len(tokens),
                               ttft_ms=1000 * elapsed[0],
                               decode_tokens_s=(len(tokens) - 1) / span if span > 0 else None)
-            if line == done:
+            completion = re.fullmatch(done_pattern, line)
+            if completion:
+                done = line
                 break
         worker.wait(25)
         bridge.wait(25)
+        observed_steps, logical_bytes = map(int, completion.groups())
+        if logical_bytes != observed_steps * ROW_BYTES or not len(prompt) <= observed_steps <= steps:
+            raise RuntimeError('Invalid committed position count')
+        if not options.workload and observed_steps != steps:
+            raise RuntimeError('Parity reference ended before its requested length')
+        steps = observed_steps
+        generated = steps - len(prompt) + 1
+        report['generated_tokens'] = generated
         activation_bytes = steps * ROW_BYTES
         if options.spec_width > 1:
             stats = [line for line in worker.lines if line.startswith('SHM_SPEC ')]
@@ -270,13 +305,24 @@ def run_stage(options):
         if options.require_resident_experts and (gpu_slots + ram_slots != (end - begin) * 512 or sum(read_bytes)):
             raise RuntimeError('Stage did not keep every owned expert in VRAM or RAM')
         if head:
-            report.update(tokens=tokens, expected=expected)
-            if len(tokens) == count:
-                report.update(ttft_ms=1000 * elapsed[0], decode_tokens_s=(count - 1) / (elapsed[-1] - elapsed[0]))
-            if tokens != expected:
+            report['tokens'] = tokens
+            if len(tokens) != generated:
+                raise RuntimeError('Output token count differs from the committed position count')
+            report.update(ttft_ms=1000 * elapsed[0],
+                          decode_tokens_s=(generated - 1) / (elapsed[-1] - elapsed[0]) if generated > 1 else None)
+            if options.workload:
+                outcomes = [re.fullmatch(r'SHM_GENERATION (\d+) (\d+) ([01]) (eos|length)', line)
+                            for line in worker.lines if line.startswith('SHM_GENERATION ')]
+                if len(outcomes) != 1 or not outcomes[0] or int(outcomes[0][1]) != generated:
+                    raise RuntimeError('Missing workload completion counters')
+                report.update(reasoning_tokens=int(outcomes[0][2]), reasoning_forced=outcomes[0][3] == '1',
+                              finish_reason=outcomes[0][4])
+            else:
+                report['expected'] = expected
+            if expected is not None and tokens != expected:
                 mismatch = next((i for i, pair in enumerate(zip(tokens, expected), 1) if pair[0] != pair[1]), None)
                 raise RuntimeError(f'Token parity failed, first differing position {mismatch}; received {len(tokens)} of {count}')
-        report['status'] = 'match'
+        report['status'] = 'complete' if options.workload else 'match'
     except Exception as error:
         report.update(status='error', error=str(error))
         raise
@@ -287,7 +333,7 @@ def run_stage(options):
         metrics = ('expert_gpu_slots', 'expert_ram_slots', 'expert_ram_bytes', 'expert_file_bytes',
                    'drafts_proposed', 'drafts_accepted', 'ttft_ms', 'decode_tokens_s',
                    'forward_payload_bytes', 'reverse_payload_bytes')
-        status.update('verified' if report['status'] == 'match' else 'failed',
+        status.update({'match': 'verified', 'complete': 'complete'}.get(report['status'], 'failed'),
                       **{key: report[key] for key in metrics if key in report})
         path = folder / 'stage.json'
         path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -315,7 +361,11 @@ def parse_options():
     parser.add_argument('--draft-conf', type=float, default=0.7)
     for option in ('engine', 'bridge', 'model-root', 'runtime-dir', 'profile'):
         parser.add_argument('--' + option, type=lambda value: Path(value).resolve(strict=True), required=True)
-    parser.add_argument('--reference', type=lambda value: Path(value).resolve(strict=True))
+    request = parser.add_mutually_exclusive_group()
+    request.add_argument('--reference', type=lambda value: Path(value).resolve(strict=True))
+    request.add_argument('--workload', type=lambda value: Path(value).resolve(strict=True),
+                         help='run a greedy request with EOS and thinking budget, without assuming reference tokens')
+    parser.add_argument('--request-timeout', type=int, help='wall-clock time allowed for prompt ingestion and generation')
     parser.add_argument('--output-dir', type=Path, default=PROJECT / 'artifacts/qwen-tcp-relay')
     parser.add_argument('--monitor-state-dir', type=Path,
                         default=Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'StrataTunnel/monitor')
@@ -329,11 +379,16 @@ def parse_options():
         options.spec_width = 2 if preset else 1
     if preset:
         options.require_resident_experts = True
-        options.reference = options.reference or IQ3_REFERENCE
+        if not options.workload:
+            options.reference = options.reference or IQ3_REFERENCE
         if options.spec_width > 1 and options.drafter == 'dflash2':
             options.draft_taps = options.draft_taps or '5,15,25,35,45'
-    if options.reference is None or not options.reference.is_file():
+    if not options.workload and (options.reference is None or not options.reference.is_file()):
         parser.error('Use --reference FILE or the bundled reference in --preset iq3-dflash2')
+    if options.workload and (not options.workload.is_file() or options.spec_width != 1):
+        parser.error('--workload requires a file and serial verification (--spec-width 1)')
+    if options.request_timeout is not None and options.request_timeout <= 0:
+        parser.error('--request-timeout must be positive')
     if not re.fullmatch(r'[0-9a-fA-F]{32}', options.run_id):
         parser.error('--run-id must be 32 hexadecimal digits')
     if not 0 <= options.port <= 65535 or (options.role == 'head' and not options.port):

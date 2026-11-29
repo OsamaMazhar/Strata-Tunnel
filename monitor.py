@@ -20,7 +20,8 @@ from urllib.request import ProxyHandler, build_opener
 
 
 STAGE_FIELDS = (
-    'run_id', 'role', 'layer_range', 'model', 'phase', 'updated_at', 'requested_tokens', 'generated_tokens',
+    'run_id', 'role', 'layer_range', 'model', 'phase', 'updated_at', 'prompt_tokens', 'context_tokens',
+    'requested_tokens', 'generated_tokens', 'reasoning_budget_tokens',
     'draft', 'ttft_ms', 'decode_tokens_s', 'expert_gpu_slots', 'expert_ram_slots', 'expert_ram_bytes',
     'expert_file_bytes', 'forward_payload_bytes', 'reverse_payload_bytes', 'drafts_proposed', 'drafts_accepted',
 )
@@ -131,10 +132,10 @@ def request_handler(node, peers, allowed, html):
                 return
             if self.path == '/':
                 self.send_body('text/html; charset=utf-8', html)
-            elif self.path == '/api/node':
+            elif self.path == '/api/node' and node is not None:
                 self.send_json(node.snapshot())
             elif self.path == '/api/cluster':
-                nodes = [node.snapshot()]
+                nodes = [node.snapshot()] if node is not None else []
                 if peers:
                     with ThreadPoolExecutor(max_workers=len(peers)) as pool:
                         nodes.extend(pool.map(fetch_peer, peers))
@@ -174,6 +175,7 @@ def main():
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--allow-client', action='append', type=ipv4, default=[])
     parser.add_argument('--peer', action='append', type=peer_address, default=[], metavar='NAME=http://IP:PORT')
+    parser.add_argument('--viewer-only', action='store_true', help='show only the configured peer nodes')
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--state-dir', type=Path,
                         default=Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'StrataTunnel/monitor')
@@ -182,9 +184,12 @@ def main():
         parser.error('Invalid port or GPU index')
     if not options.bind.is_loopback and not options.allow_client:
         parser.error('A LAN bind requires at least one --allow-client address')
+    if options.viewer_only and not options.peer:
+        parser.error('--viewer-only requires at least one --peer')
 
     html = Path(__file__).with_name('monitor-dashboard.html').read_bytes()
-    handler = request_handler(Node(options), options.peer, set(options.allow_client), html)
+    handler = request_handler(None if options.viewer_only else Node(options), options.peer,
+                              set(options.allow_client), html)
     with ThreadingHTTPServer((str(options.bind), options.port), handler) as server:
         print(f'MONITOR http://{options.bind}:{server.server_port}', flush=True)
         try:

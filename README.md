@@ -109,6 +109,31 @@ To view the same dashboard from a management PC, start the head monitor with
 configured client address if the firewall requires it. Use the monitor on
 the private management network.
 
+A separate management host can run its own dashboard with
+`--viewer-only --peer "5070=http://HEAD_IP:8765" --peer "3060=http://TAIL_IP:8765"`.
+In that mode allow the management host's address on both node monitors.
+
+### Longer requests
+
+Use `--workload FILE --spec-width 1` on both hosts to measure a real prompt
+whose exact output is unknown. The JSON uses the same model revision,
+engine arguments, environment, prompt IDs, and requested token count as a
+reference. Supply `eos_ids` and, if the rendered prompt starts inside a
+thinking block, `reasoning_budget_tokens` and `reasoning_close_token`. The
+head enforces that budget and reports the actual generated and thinking token
+counts. The token limit includes thinking. `--request-timeout` sets the
+wall-clock limit in seconds. Prompt ingestion in this path is still one
+position per round trip.
+
+With UD-Q4_K_XL-v31 at a 31/17 cut, a 131,072-cell k8v4 context with a
+32,768-cell VRAM window loaded all target experts into VRAM and RAM.
+An 8,192-token chat prompt using medium effort and a 3,072-token thinking
+budget reached the first token in 301.75 seconds. It generated 14,844
+tokens, including 437 thinking tokens, and stopped at EOS before the
+16,384-token cap. Decode averaged 29.21 tok/s, and both workers reported
+zero expert file reads during the request.
+[Long-request report](artifacts/qwen-tcp-relay/bccf7235eafc4efa825b9c47b335f21b/relay.json).
+
 ### Repository contents
 
 Publish the bridge, worker headers, build files, upstream patches, stage

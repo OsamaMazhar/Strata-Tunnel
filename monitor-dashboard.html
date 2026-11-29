@@ -60,8 +60,8 @@
   const memory = (used, total) => Number.isFinite(used) && Number.isFinite(total)
     ? number(used, 1) + ' / ' + number(total, 1) + ' GiB' : '—';
   const percent = (used, total) => total > 0 ? 100 * used / total : 0;
-  const phaseNames = {starting: 'Starting', ready: 'Ready', running: 'Running', decoding: 'Decoding',
-                      verified: 'Verified', failed: 'Failed'};
+  const phaseNames = {starting: 'Starting', ready: 'Ready', running: 'Running', prefilling: 'Prefilling', decoding: 'Decoding',
+                      verified: 'Verified', complete: 'Completed', failed: 'Failed'};
   function el(tag, cls = '', value = '') {
     const element = document.createElement(tag);
     if (cls) element.className = cls;
@@ -93,9 +93,12 @@
     section.append(heading, el('div', 'detail', (stage.model || '') + ' · ' + (stage.run_id || '').slice(0, 8)));
     const metrics = el('dl', 'data');
     if (stage.role === 'head') {
+      if (Number.isFinite(stage.prompt_tokens)) field(metrics, 'Input / context',
+        number(stage.prompt_tokens) + ' / ' + number(stage.context_tokens) + ' tokens');
       field(metrics, 'Output', number(stage.generated_tokens) + ' / ' + number(stage.requested_tokens) + ' tokens');
       field(metrics, 'Decode', Number.isFinite(stage.decode_tokens_s) ? number(stage.decode_tokens_s, 2) + ' tok/s' : '—');
       if (Number.isFinite(stage.ttft_ms)) field(metrics, 'First token', number(stage.ttft_ms / 1000, 2) + ' s');
+      if (stage.reasoning_budget_tokens > 0) field(metrics, 'Thinking budget', number(stage.reasoning_budget_tokens) + ' tokens');
     }
     if (Number.isFinite(stage.expert_gpu_slots)) field(metrics, 'Experts in VRAM / RAM',
       number(stage.expert_gpu_slots) + ' / ' + number(stage.expert_ram_slots));
