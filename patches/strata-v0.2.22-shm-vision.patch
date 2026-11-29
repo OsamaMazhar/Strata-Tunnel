@@ -1,0 +1,90 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -13575,6 +13575,24 @@
+                 const bool mtp_draft = std::getenv("STRATA_TUNNEL_DRAFT_MTP") != nullptr;
+                 const bool speculate = dflash || mtp_draft;
+                 const bool head = std::strcmp(role, "head") == 0;
++                const char* grid_file = std::getenv("STRATA_TUNNEL_VISION_GRID");
++                const char* embeddings_file = std::getenv("STRATA_TUNNEL_VISION_EMBEDDINGS");
++                strata_tunnel::require(o.vision == (grid_file != nullptr) && (!grid_file || (!speculate && head == (embeddings_file != nullptr))),
++                                       "Tunnel vision requires a position grid on both stages and embeddings only on the head");
++                strata_tunnel::VisionPrompt vision;
++                std::unique_ptr<float, decltype(&cudaFree)> image_row(nullptr, cudaFree);
++                if (grid_file) {
++                    vision.load(grid_file, embeddings_file, static_cast<size_t>(g.n_embd), mrope_host);
++                    strata_tunnel::require(cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
++                                                      cudaMemcpyHostToDevice) == cudaSuccess, "Cannot upload tunnel image positions");
++                    if (head) {
++                        float* row = nullptr;
++                        strata_tunnel::require(cudaMalloc(&row, g.n_embd * sizeof(float)) == cudaSuccess,
++                                               "Cannot allocate a tunnel image row");
++                        image_row.reset(row);
++                    }
++                    std::fprintf(stderr, "SHM_VISION %s positions ready\n", role);
++                }
+                 strata_tunnel::require(n_stages == 1 && o.batch == 0 && !(dflash && mtp_draft) &&
+                     use_mtp == (mtp_draft && head) && use_df2 == (dflash && head) &&
+                     o.suffix_draft == 0 && o.lookup_chain == 0 && o.lookup_max_t == 0 && o.pcie_frac == 0.0,
+@@ -13710,7 +13728,20 @@
+                     return worker.run_spec(xcache, src, g.n_expert, tail_tap_bytes, verify, commit, draft, feedback);
+                 }
+ #endif
++                bool image_graph = false;
+                 return worker.run(xcache, src, g.n_expert, [&](int32_t input, uint32_t pos) {
++                    if (grid_file) {
++                        const float* embedding = vision.embedding(pos, input);
++                        if ((embedding != nullptr) != image_graph) {
++                            int dropped = 0;
++                            if (!local.drop_window_graphs(dropped, err)) throw std::runtime_error(err);
++                            image_graph = embedding != nullptr;
++                            local.set_tunnel_image_row(image_graph ? image_row.get() : nullptr);
++                        }
++                        if (embedding)
++                            strata_tunnel::require(cudaMemcpy(image_row.get(), embedding, g.n_embd * sizeof(float),
++                                                              cudaMemcpyHostToDevice) == cudaSuccess, "Cannot upload a tunnel image row");
++                    }
+                     int32_t pick = -1;
+                     verify(&input, 1, pos, &pick);
+                     commit(1);
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1649,7 +1649,13 @@
+         copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
+         copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
+         copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+-    } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
++    }
++#ifdef STRATA_TUNNEL_WORKER
++    else if (tunnel_image_row_) {
++        broadcast_streams(tunnel_image_row_, R_, N, (int) HC, T, cs);
++    }
++#endif
++    else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
+         ne->gather_dev(tok_, T, emb_, cs);
+         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+     } else {
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -206,6 +206,9 @@
+     void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
+         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
+     }
++#ifdef STRATA_TUNNEL_WORKER
++    void set_tunnel_image_row(const float* device_row) { tunnel_image_row_ = device_row; }
++#endif
+     /// The rows the hand-off buffers of `set_stage` hold (0: kVerifyMaxT, the default).  More than --batch's 8 slots on a
+     /// layer split: the pipelined slot groups write their rows at hbase = group * rows-per-group, one row per slot.
+     void set_handoff_rows(int rows) { handoff_rows_ = rows; }
+@@ -614,6 +617,9 @@
+     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
+     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyNarrowT)
+     const float* hand_in_ = nullptr;
++#ifdef STRATA_TUNNEL_WORKER
++    const float* tunnel_image_row_ = nullptr;
++#endif
+     float* hand_out_ = nullptr;
+     uint32_t* hflag_in_h_ = nullptr;     ///< set_handoff_flags: the incoming hand-off's ready word (host / device)
+     uint32_t* hflag_in_d_ = nullptr;

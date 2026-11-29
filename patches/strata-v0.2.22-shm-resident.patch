@@ -1,0 +1,84 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -13575,9 +13575,11 @@
+                 const bool mtp_draft = std::getenv("STRATA_TUNNEL_DRAFT_MTP") != nullptr;
+                 const bool speculate = dflash || mtp_draft;
+                 const bool head = std::strcmp(role, "head") == 0;
++                const bool resident = std::getenv("STRATA_TUNNEL_RESIDENT") != nullptr;
+                 const char* grid_file = std::getenv("STRATA_TUNNEL_VISION_GRID");
+                 const char* embeddings_file = std::getenv("STRATA_TUNNEL_VISION_EMBEDDINGS");
+-                strata_tunnel::require(o.vision == (grid_file != nullptr) && (!grid_file || (!speculate && head == (embeddings_file != nullptr))),
++                strata_tunnel::require(resident ? o.vision && !speculate && !grid_file && !embeddings_file :
++                                       o.vision == (grid_file != nullptr) && (!grid_file || (!speculate && head == (embeddings_file != nullptr))),
+                                        "Tunnel vision requires a position grid on both stages and embeddings only on the head");
+                 strata_tunnel::VisionPrompt vision;
+                 std::unique_ptr<float, decltype(&cudaFree)> image_row(nullptr, cudaFree);
+@@ -13585,13 +13587,13 @@
+                     vision.load(grid_file, embeddings_file, static_cast<size_t>(g.n_embd), mrope_host);
+                     strata_tunnel::require(cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                                       cudaMemcpyHostToDevice) == cudaSuccess, "Cannot upload tunnel image positions");
+-                    if (head) {
+-                        float* row = nullptr;
+-                        strata_tunnel::require(cudaMalloc(&row, g.n_embd * sizeof(float)) == cudaSuccess,
+-                                               "Cannot allocate a tunnel image row");
+-                        image_row.reset(row);
+-                    }
+                     std::fprintf(stderr, "SHM_VISION %s positions ready\n", role);
++                }
++                if (head && (grid_file || resident)) {
++                    float* row = nullptr;
++                    strata_tunnel::require(cudaMalloc(&row, g.n_embd * sizeof(float)) == cudaSuccess,
++                                           "Cannot allocate a tunnel image row");
++                    image_row.reset(row);
+                 }
+                 strata_tunnel::require(n_stages == 1 && o.batch == 0 && !(dflash && mtp_draft) &&
+                     use_mtp == (mtp_draft && head) && use_df2 == (dflash && head) &&
+@@ -13728,9 +13730,9 @@
+                     return worker.run_spec(xcache, src, g.n_expert, tail_tap_bytes, verify, commit, draft, feedback);
+                 }
+ #endif
+-                bool image_graph = false;
+-                return worker.run(xcache, src, g.n_expert, [&](int32_t input, uint32_t pos) {
+-                    if (grid_file) {
++                bool image_graph = false, has_image = grid_file != nullptr;
++                const auto step = [&](int32_t input, uint32_t pos) {
++                    if (has_image) {
+                         const float* embedding = vision.embedding(pos, input);
+                         if ((embedding != nullptr) != image_graph) {
+                             int dropped = 0;
+@@ -13746,7 +13748,33 @@
+                     verify(&input, 1, pos, &pick);
+                     commit(1);
+                     return pick;
+-                });
++                };
++                if (resident) {
++                    const auto prepare = [&](const std::string& grid, const char* embeddings) {
++                        bool upload = has_image || !grid.empty();
++                        has_image = !grid.empty();
++                        if (has_image) {
++                            std::istringstream input(grid);
++                            vision.load(input, embeddings, static_cast<size_t>(g.n_embd), mrope_host);
++                        } else if (upload) {
++                            for (size_t c = 0; c < mrope_host.size() / 3; ++c)
++                                mrope_host[c * 3] = mrope_host[c * 3 + 1] = mrope_host[c * 3 + 2] = static_cast<int32_t>(c);
++                        }
++                        if (upload)
++                            strata_tunnel::require(cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
++                                                              cudaMemcpyHostToDevice) == cudaSuccess, "Cannot upload request positions");
++                        if (image_graph) {
++                            int dropped = 0;
++                            if (!local.drop_window_graphs(dropped, err)) throw std::runtime_error(err);
++                            local.set_tunnel_image_row(nullptr);
++                            image_graph = false;
++                        }
++                        strata::core::session_zero(ss, g, nullptr, main_cs);
++                        strata_tunnel::require(cudaDeviceSynchronize() == cudaSuccess, "Cannot reset request state");
++                    };
++                    return worker.run_resident(xcache, src, g.n_expert, prepare, step);
++                }
++                return worker.run(xcache, src, g.n_expert, step);
+             } catch (const std::exception& error) {
+                 std::fprintf(stderr, "strata SHM worker: %s\n", error.what());
+                 return 1;

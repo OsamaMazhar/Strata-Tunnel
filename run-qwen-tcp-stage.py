@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import re
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -15,12 +16,30 @@ import time
 ROW_BYTES = 51216
 DEFAULT_CUT = 24
 LAYERS = 48
+EXPERTS_PER_LAYER = 512
 PROJECT = Path(__file__).resolve().parent
 IQ3_REFERENCE = PROJECT / 'references/iq3-xxs-v31-greedy.json'
 
 
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
+
+
+def read_expert_profile(path, *, expected_sha256=None):
+    data = path.read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f'Expert profile differs from the pinned ranking: {path}')
+    if len(data) < 24:
+        raise ValueError(f'Incomplete expert profile: {path}')
+    magic, version, layers, experts, slots, count = struct.unpack_from('<4s5I', data)
+    ranked_end = 24 + 4 * count
+    if ((magic, version, layers, experts) != (b'STRP', 1, LAYERS, EXPERTS_PER_LAYER)
+            or not 0 < count <= slots or len(data) not in (ranked_end, ranked_end + 4 * layers * experts)):
+        raise ValueError(f'Invalid expert profile header: {path}')
+    pairs = list(struct.iter_unpack('<HH', data[24:ranked_end]))
+    if len(set(pairs)) != count or any(layer >= LAYERS or expert >= EXPERTS_PER_LAYER for layer, expert in pairs):
+        raise ValueError(f'Duplicate or out-of-range pair in expert profile: {path}')
+    return pairs
 
 
 class StageStatus:
@@ -56,9 +75,10 @@ class StageStatus:
 
 
 class Child:
-    def __init__(self, argv, log_path, env=None, stdin=False):
+    def __init__(self, argv, log_path, env=None, stdin=False, history_limit=None):
         self.events = queue.Queue()
         self.lines = []
+        self.history_limit = history_limit
         self.process = subprocess.Popen(
             argv, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -76,6 +96,8 @@ class Child:
                     log.write(raw)
                     line = raw.rstrip()
                     self.lines.append(line)
+                    if self.history_limit and len(self.lines) > self.history_limit:
+                        del self.lines[:-self.history_limit]
                     self.events.put((received_at, line))
         finally:
             self.events.put((time.perf_counter(), None))
@@ -141,12 +163,175 @@ def worker_args(options, reference):
         args.append('--spec-split')
     for key in ('--native', '--ple-gguf'):
         values[key] = root / 'gguf' / Path(args[args.index(key) + 1]).name
+    if options.ple_table is not None:
+        values['--ple-gguf'] = options.ple_table
     for key, value in values.items():
         args[args.index(key) + 1] = str(value)
     for path in (root / 'pack' / 'dense.bin', root / 'pack' / 'index.txt', options.profile):
         if not path.is_file():
             raise RuntimeError(f'Missing worker input: {path}')
     return args
+
+
+class ResidentStage:
+    def __init__(self, options):
+        self.options = options
+        self.role = options.role
+        self.begin, self.end = (0, options.cut) if self.role == 'head' else (options.cut, LAYERS)
+        self.folder = options.output_dir / options.run_id / self.role
+        self.folder.mkdir(parents=True)
+        self.status = StageStatus(options, [self.begin, self.end])
+        self.bridge = self.worker = None
+        self.requests = 0
+        self.status.update('starting')
+        try:
+            pairs = read_expert_profile(options.profile)
+            owned = (self.end - self.begin) * EXPERTS_PER_LAYER
+            if len(pairs) != owned or any(not self.begin <= layer < self.end for layer, _ in pairs):
+                raise RuntimeError('The resident profile must contain every owned expert and no foreign layers')
+            reference = read_json(options.workload)
+            args = worker_args(options, reference) + ['--vision']
+            env = {key: value for key, value in os.environ.items() if not key.startswith('STRATA_')}
+            env.update(reference['environment'])
+            env.update(STRATA_TUNNEL_RUN=options.run_id, STRATA_TUNNEL_ROLE=self.role, STRATA_TUNNEL_CUT=str(options.cut),
+                       STRATA_TUNNEL_RESIDENT='1', STRATA_TUNNEL_CACHE_SCOPE='stage', STRATA_TUNNEL_MEMORY_SCOPE='stage',
+                       STRATA_TUNNEL_FIXED_GPU_EXPERTS=str(options.fixed_gpu_experts), CUDA_VISIBLE_DEVICES='0')
+            env['PATH'] = str(options.runtime_dir) + os.pathsep + env['PATH']
+            operation = 'tcp-connect-resident' if self.role == 'head' else 'tcp-listen-resident'
+            self.bridge = Child([str(options.bridge), operation, options.run_id, str(options.port), options.ip],
+                                self.folder / 'bridge.log', history_limit=80)
+            self.bridge.expect('BRIDGE_READY' if self.role == 'head' else r'BRIDGE_LISTENING \d+', 30)
+            self.worker = Child([str(options.engine), *args], self.folder / 'worker.log', env, stdin=self.role == 'head', history_limit=80)
+            self.pid = self.worker.process.pid
+            cache = self.worker.expect(r'SHM_CACHE \d+ \d+ \d+ \d+ \d+', 300, self.bridge)
+            gpu, foreign_gpu, ram, foreign_ram, ram_bytes = map(int, cache.split()[1:])
+            if foreign_gpu or foreign_ram or gpu != options.fixed_gpu_experts or gpu + ram != owned:
+                raise RuntimeError(f'Resident expert layout failed: {cache}; expected {options.fixed_gpu_experts} GPU and {owned} total')
+            self.worker.expect(f'SHM_READY {self.role} {self.pid} {self.begin} {self.end} {ROW_BYTES}', 15, self.bridge)
+            self.status.update('ready', worker_pid=self.pid, expert_gpu_slots=gpu, expert_ram_slots=ram,
+                               expert_ram_bytes=ram_bytes, context_tokens=int(args[args.index('--max-context') + 1]))
+        except BaseException:
+            self.close('failed')
+            raise
+
+    def alive(self):
+        return self.worker and self.bridge and self.worker.process.poll() is None and self.bridge.process.poll() is None
+
+    def complete(self, line, read_bytes):
+        expected = rf'SHM_DONE {self.role} {self.pid} {self.begin} {self.end} {self.end-self.begin} (\d+) (\d+)'
+        match = re.fullmatch(expected, line)
+        if not match:
+            raise RuntimeError(f'Unexpected worker completion: {line}')
+        steps, sent = map(int, match.groups())
+        if read_bytes != [0] * steps or sent != steps * ROW_BYTES:
+            raise RuntimeError('Resident request had expert SSD reads or an invalid hand-off count')
+        self.bridge.expect(f'BRIDGED {steps} {sent}', 15, self.worker)
+        self.requests += 1
+        return steps, sent
+
+    def generate(self, work, emit, grid=None, embeddings=None):
+        count = work['requested_tokens']
+        prompt = work['prompt_ids']
+        hold = work.get('reasoning_budget_tokens') or 0
+        control = f'hold={hold}:{work["reasoning_close_token"]} ' if hold else ''
+        control += 'eos=' + ','.join(map(str, work['eos_ids'])) + ' '
+        fields = (str(grid) if grid else '', str(embeddings) if embeddings else '')
+        if any(re.search(r'[\r\n\t]', field) for field in fields):
+            raise ValueError('An embedding path contains an invalid control character')
+        self.status.update('prefilling', prompt_tokens=len(prompt), requested_tokens=count, generated_tokens=0)
+        self.worker.process.stdin.write('\t'.join((*fields, f'GEN {count} temperature=0 {control}' + ','.join(map(str, prompt)))) + '\n')
+        self.worker.process.stdin.flush()
+        received, outcome, reads = [], None, []
+        started = time.perf_counter()
+        deadline = started + self.options.request_timeout
+        while True:
+            at, line = self.worker.next_line(deadline, self.bridge)
+            if re.fullmatch(r'T \d+', line):
+                received.append(at)
+                span = at - received[0]
+                self.status.update('decoding' if len(received) == 1 else None, generated_tokens=len(received),
+                                   ttft_ms=(received[0]-started)*1000, decode_tokens_s=(len(received)-1)/span if span else None)
+                emit(int(line[2:]))
+            elif line.startswith('SHM_GENERATION '):
+                outcome = line.split()[1:]
+            elif line.startswith('SHM_FILE_BYTES '):
+                reads = list(map(int, line.split()[1:]))
+            elif line.startswith('SHM_DONE '):
+                steps, sent = self.complete(line, reads)
+                break
+        if not outcome or int(outcome[0]) != len(received) or steps != len(prompt) + len(received) - 1:
+            raise RuntimeError('Resident head completion did not match the request')
+        ttft = (received[0] - started) * 1000
+        decode = (received[-1] - received[0]) * 1000
+        self.status.update('ready', generated_tokens=len(received), expert_file_bytes=0, forward_payload_bytes=sent,
+                           requests_served=self.requests)
+        return {'steps': steps, 'bytes': sent, 'request': self.requests, 'generated': len(received),
+                'prompt_tokens': len(prompt), 'prompt_ms': ttft, 'decode_ms': decode, 'reused': 0,
+                'finish': 'stop' if outcome[3] == 'eos' else 'length'}
+
+    def follow(self, stop):
+        reads = []
+        while not stop.is_set():
+            try:
+                _, line = self.worker.events.get(timeout=0.5)
+            except queue.Empty:
+                bridge_exit = self.bridge.process.poll()
+                if bridge_exit == 0:
+                    # The bridge can forward the shutdown acknowledgement before the engine finishes freeing CUDA resources.
+                    self.worker.wait(8)
+                    return
+                if bridge_exit is not None:
+                    raise RuntimeError(f'Resident bridge exited unexpectedly: {self.bridge.lines[-4:]}')
+                continue
+            if line is None:
+                self.worker.wait(5)
+                self.bridge.wait(5)
+                return
+            if line == 'SHM_REQUEST':
+                self.status.update('running')
+            elif line.startswith('SHM_FILE_BYTES '):
+                reads = list(map(int, line.split()[1:]))
+            elif line.startswith('SHM_DONE '):
+                steps, sent = self.complete(line, reads)
+                self.status.update('ready', expert_file_bytes=0, forward_payload_bytes=sent, requests_served=self.requests)
+                print(f'RESIDENT_DONE {self.requests} {steps} {sent}', flush=True)
+
+    def close(self, phase='stopped'):
+        if self.worker and self.worker.process.poll() is None and self.role == 'head':
+            try:
+                self.worker.process.stdin.write('QUIT\n')
+                self.worker.process.stdin.flush()
+                self.worker.wait(8)
+                self.bridge.wait(5)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+        for child in (self.worker, self.bridge):
+            if child:
+                child.close()
+        self.status.update(phase)
+
+
+def run_resident_tail(options):
+    import sys
+
+    stop = threading.Event()
+
+    def parent_lifetime():
+        while os.read(sys.stdin.fileno(), 1):
+            pass
+        stop.set()
+
+    threading.Thread(target=parent_lifetime, daemon=True).start()
+    stage = ResidentStage(options)
+    try:
+        print(f'RESIDENT_READY tail {stage.pid}', flush=True)
+        stage.follow(stop)
+    except BaseException:
+        stage.close('failed')
+        raise
+    else:
+        stage.close()
+        print('RESIDENT_STOPPED tail', flush=True)
 
 
 def run_stage(options):
@@ -156,8 +341,8 @@ def run_stage(options):
     prompt = reference['prompt_ids']
     count = reference['requested_tokens']
     control = ''
-    if reference['version'] != '0.1.69' or type(count) is not int or count < 2:
-        raise RuntimeError('Use a v0.2.22 request with at least two output tokens')
+    if reference['version'] != '0.1.69' or type(count) is not int or count < (1 if options.workload else 2):
+        raise RuntimeError('Invalid v0.2.22 request or output token count')
     if options.workload:
         eos = reference['eos_ids']
         if not eos or any(type(token) is not int or token < 0 for token in eos):
@@ -181,11 +366,23 @@ def run_stage(options):
     args = worker_args(options, reference)
     head = options.role == 'head'
     begin, end = (0, options.cut) if head else (options.cut, LAYERS)
+    owned_experts = (end - begin) * EXPERTS_PER_LAYER
+    if options.fixed_gpu_experts is not None:
+        pairs = read_expert_profile(options.profile)
+        if len(pairs) != owned_experts or any(not begin <= layer < end for layer, _ in pairs):
+            raise RuntimeError(f'The fixed profile must list all {owned_experts} owned experts and no foreign layers')
     steps = len(prompt) + count - 1
     env = {key: value for key, value in os.environ.items() if not key.startswith('STRATA_')}
     env.update(reference['environment'])
     env.update(STRATA_TUNNEL_RUN=options.run_id, STRATA_TUNNEL_ROLE=options.role, STRATA_TUNNEL_CUT=str(options.cut),
                STRATA_TUNNEL_CACHE_SCOPE='stage', STRATA_TUNNEL_MEMORY_SCOPE='stage', CUDA_VISIBLE_DEVICES='0')
+    if options.fixed_gpu_experts is not None:
+        env['STRATA_TUNNEL_FIXED_GPU_EXPERTS'] = str(options.fixed_gpu_experts)
+    if options.vision_grid is not None:
+        args.append('--vision')
+        env['STRATA_TUNNEL_VISION_GRID'] = str(options.vision_grid)
+        if head:
+            env['STRATA_TUNNEL_VISION_EMBEDDINGS'] = str(options.vision_embeddings)
     if options.spec_width > 1:
         if options.drafter == 'dflash2':
             env['STRATA_TUNNEL_DRAFT_TAPS'] = options.draft_taps
@@ -219,6 +416,10 @@ def run_stage(options):
     if options.workload:
         report.update(reasoning_effort=reference.get('reasoning_effort'),
                       reasoning_budget_tokens=reference.get('reasoning_budget_tokens', 0))
+    if options.fixed_gpu_experts is not None:
+        report['fixed_gpu_experts'] = options.fixed_gpu_experts
+    if options.vision_grid is not None:
+        report['vision_grid_sha256'] = hashlib.sha256(options.vision_grid.read_bytes()).hexdigest()
     bridge = worker = None
     try:
         operation = 'tcp-connect' if head else 'tcp-listen'
@@ -231,14 +432,19 @@ def run_stage(options):
         worker = Child([str(options.engine), *args], folder / 'worker.log', env, stdin=head)
         pid = worker.process.pid
         marker = f'SHM_READY {options.role} {pid} {begin} {end} {ROW_BYTES}'
+        cache = worker.expect(r'SHM_CACHE \d+ \d+ \d+ \d+ \d+', 300, bridge)
+        gpu_slots, foreign_gpu, ram_slots, foreign_ram, ram_bytes = map(int, cache.split()[1:])
+        report.update(expert_cache=cache, expert_gpu_slots=gpu_slots, expert_ram_slots=ram_slots,
+                      foreign_gpu_experts=foreign_gpu, foreign_ram_experts=foreign_ram, expert_ram_bytes=ram_bytes)
+        if foreign_gpu or foreign_ram or not gpu_slots or not ram_slots:
+            raise RuntimeError('Worker expert cache was not restricted to its own layers')
+        if options.fixed_gpu_experts is not None and gpu_slots != options.fixed_gpu_experts:
+            raise RuntimeError(f'Fixed GPU profile needs {options.fixed_gpu_experts} experts, loaded {gpu_slots}')
+        if options.require_resident_experts and gpu_slots + ram_slots != owned_experts:
+            raise RuntimeError(f'Worker kept {gpu_slots + ram_slots} of its {owned_experts} experts in VRAM or RAM')
         print(worker.expect(marker, 300, bridge), flush=True)
-        for line in worker.lines:
-            inventory = re.fullmatch(r'SHM_CACHE (\d+) \d+ (\d+) \d+ (\d+)', line)
-            if inventory:
-                own_gpu, own_ram, ram_bytes = map(int, inventory.groups())
-                status.data.update(expert_gpu_slots=own_gpu, expert_ram_slots=own_ram, expert_ram_bytes=ram_bytes)
-                break
-        status.update('prefilling' if head else 'ready')
+        status.update('prefilling' if head else 'ready', expert_gpu_slots=gpu_slots,
+                      expert_ram_slots=ram_slots, expert_ram_bytes=ram_bytes)
         tokens, elapsed = [], []
         if head:
             token_ids = ','.join(map(str, prompt))
@@ -252,6 +458,8 @@ def run_stage(options):
             match = re.fullmatch(r'T (\d+)', line)
             if head and match:
                 tokens.append(int(match[1]))
+                if options.stream_tokens:
+                    print(line, flush=True)
                 elapsed.append(received_at - started_at)
                 span = elapsed[-1] - elapsed[0]
                 status.update('decoding' if len(tokens) == 1 else None, generated_tokens=len(tokens),
@@ -286,24 +494,20 @@ def run_stage(options):
         forwarded = f'BRIDGED {steps} {activation_bytes}'
         if forwarded not in bridge.lines:
             raise RuntimeError('Bridge frame or byte totals differ from the worker')
-        cache = [line for line in worker.lines if line.startswith('SHM_CACHE ')]
-        inventory = re.fullmatch(r'SHM_CACHE ([1-9]\d*) 0 ([1-9]\d*) 0 (\d+)', cache[0]) if len(cache) == 1 else None
-        if not inventory:
-            raise RuntimeError('Worker expert cache was not restricted to its own layers')
-        gpu_slots, ram_slots, ram_bytes = map(int, inventory.groups())
+        if [line for line in worker.lines if line.startswith('SHM_CACHE ')] != [cache]:
+            raise RuntimeError('Worker reported inconsistent expert inventories')
         counters = [line for line in worker.lines if line.startswith('SHM_FILE_BYTES ')]
         read_bytes = list(map(int, counters[0].split()[1:])) if len(counters) == 1 else []
         if len(read_bytes) != steps:
             raise RuntimeError('Worker expert I/O count does not cover every position')
-        report.update(worker_summary=done, bridge_summary=forwarded, expert_cache=cache[0],
-                      expert_gpu_slots=gpu_slots, expert_ram_slots=ram_slots, expert_ram_bytes=ram_bytes,
+        report.update(worker_summary=done, bridge_summary=forwarded,
                       expert_file_bytes=sum(read_bytes), expert_decode_file_bytes=sum(read_bytes[len(prompt):]),
                       forward_payload_bytes=activation_bytes)
         vram = [line for line in worker.lines if line.startswith('SHM_VRAM ')]
         if len(vram) == 1:
             report['vram_free_bytes_at_ready'], report['vram_total_bytes'] = map(int, vram[0].split()[1:])
-        if options.require_resident_experts and (gpu_slots + ram_slots != (end - begin) * 512 or sum(read_bytes)):
-            raise RuntimeError('Stage did not keep every owned expert in VRAM or RAM')
+        if options.require_resident_experts and sum(read_bytes):
+            raise RuntimeError('Stage read expert weights from SSD during the request')
         if head:
             report['tokens'] = tokens
             if len(tokens) != generated:
@@ -341,7 +545,7 @@ def run_stage(options):
     print(json.dumps(report), flush=True)
 
 
-def parse_options():
+def parse_options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('role', choices=('head', 'tail'))
     parser.add_argument('--preset', choices=('iq3-dflash2',), help='validated full-resident IQ3 DFlash2 configuration')
@@ -350,6 +554,8 @@ def parse_options():
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--cut', type=int, default=DEFAULT_CUT, help='first Flash-Next layer on the tail')
     parser.add_argument('--expert-slots', type=int)
+    parser.add_argument('--fixed-gpu-experts', type=int,
+                        help='require this many GPU experts from a complete, stage-only ranked profile')
     parser.add_argument('--resident-gib', type=float)
     parser.add_argument('--require-resident-experts', action='store_true')
     parser.add_argument('--spec-width', type=int, help='1 disables drafting, 2–8 sets the verifier window')
@@ -361,6 +567,12 @@ def parse_options():
     parser.add_argument('--draft-conf', type=float, default=0.7)
     for option in ('engine', 'bridge', 'model-root', 'runtime-dir', 'profile'):
         parser.add_argument('--' + option, type=lambda value: Path(value).resolve(strict=True), required=True)
+    parser.add_argument('--ple-table', type=lambda value: Path(value).resolve(strict=True),
+                        help='standalone PLE GGUF from the same model revision')
+    parser.add_argument('--vision-grid', type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument('--vision-embeddings', type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument('--stream-tokens', action='store_true')
+    parser.add_argument('--resident-tail', action='store_true', help='keep the tail resident for an attached head')
     request = parser.add_mutually_exclusive_group()
     request.add_argument('--reference', type=lambda value: Path(value).resolve(strict=True))
     request.add_argument('--workload', type=lambda value: Path(value).resolve(strict=True),
@@ -369,7 +581,9 @@ def parse_options():
     parser.add_argument('--output-dir', type=Path, default=PROJECT / 'artifacts/qwen-tcp-relay')
     parser.add_argument('--monitor-state-dir', type=Path,
                         default=Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'StrataTunnel/monitor')
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
+    if options.ple_table is not None and not options.ple_table.is_file():
+        parser.error('--ple-table must be a GGUF file')
     preset = options.preset == 'iq3-dflash2'
     if options.expert_slots is None:
         options.expert_slots = 2400 if preset else 640
@@ -387,6 +601,15 @@ def parse_options():
         parser.error('Use --reference FILE or the bundled reference in --preset iq3-dflash2')
     if options.workload and (not options.workload.is_file() or options.spec_width != 1):
         parser.error('--workload requires a file and serial verification (--spec-width 1)')
+    if options.resident_tail and (options.role != 'tail' or not options.workload or not options.fixed_gpu_experts or options.vision_grid):
+        parser.error('--resident-tail requires a fixed tail and boot workload')
+    if options.vision_grid:
+        if not options.workload or not options.vision_grid.is_file() or (options.role == 'head') != bool(options.vision_embeddings):
+            parser.error('Tunnel vision needs a serial workload and a grid on both stages, with embeddings only on the head')
+        if options.vision_embeddings and not options.vision_embeddings.is_file():
+            parser.error('Tunnel vision embeddings must be a file')
+    elif options.vision_embeddings:
+        parser.error('Tunnel vision embeddings require a grid')
     if options.request_timeout is not None and options.request_timeout <= 0:
         parser.error('--request-timeout must be positive')
     if not re.fullmatch(r'[0-9a-fA-F]{32}', options.run_id):
@@ -397,6 +620,8 @@ def parse_options():
         parser.error(f'--cut must be between 2 and {LAYERS - 1}')
     if not 1 <= options.expert_slots <= 2600:
         parser.error('--expert-slots must be between 1 and 2600')
+    if options.fixed_gpu_experts is not None and not 1 <= options.fixed_gpu_experts <= LAYERS * EXPERTS_PER_LAYER:
+        parser.error('--fixed-gpu-experts is out of range')
     if not 1 <= options.resident_gib < 2**34:
         parser.error('--resident-gib must be at least 1 and fit the engine byte counter')
     if not 1 <= options.spec_width <= 8 or not 0 <= options.draft_conf <= 1:
@@ -422,4 +647,8 @@ def parse_options():
 
 
 if __name__ == '__main__':
-    run_stage(parse_options())
+    options = parse_options()
+    if options.resident_tail:
+        run_resident_tail(options)
+    else:
+        run_stage(options)

@@ -7,18 +7,34 @@
 using namespace strata_tunnel;
 
 struct Transfer {
+    explicit Transfer(bool keep_open = false) : resident(keep_open), active(!keep_open) {}
+    bool resident, active;
     uint32_t count = 0, cut = 0;
     uint64_t total = 0, feedback = 0;
 
     void check_request(const Header& request) {
-        if (count == 0) cut = request.cut;
+        if (cut == 0) cut = request.cut;
+        if (resident && !active) {
+            require(request.cut == cut && (request.kind == Kind::begin || request.kind == Kind::shutdown),
+                    "Expected a request boundary while the bridge is idle");
+            return;
+        }
         require(request.cut == cut && request.position == count &&
                 (request.kind == Kind::activation || request.kind == Kind::window ||
                  (request.kind == Kind::finish && count != 0)), "Unexpected bridge request");
     }
 
     bool record(const Header& request, const Header& response, const void* reply) {
-        if (request.kind == Kind::finish) return false;
+        if (request.kind == Kind::shutdown) return false;
+        if (request.kind == Kind::begin) { active = true; return true; }
+        if (request.kind == Kind::finish) {
+            if (!resident) return false;
+            report();
+            count = 0;
+            total = feedback = 0;
+            active = false;
+            return true;
+        }
         total += request.bytes;
         if (request.kind == Kind::window) {
             Verdict verdict{};
@@ -33,8 +49,10 @@ struct Transfer {
     }
 
     int report() const {
+        if (count == 0) return 0;
         std::printf("BRIDGED %u %llu\n", count, static_cast<unsigned long long>(total));
         if (feedback) std::printf("BRIDGE_FEEDBACK %llu\n", static_cast<unsigned long long>(feedback));
+        std::fflush(stdout);
         return 0;
     }
 };
@@ -80,7 +98,7 @@ static void check_session(const TcpSocket& peer, const std::string& id) {
     require(id.compare(0, id.size(), received.data(), received.size()) == 0, "TCP run ID mismatch");
 }
 
-static int tcp_listen(const std::string& id, const char* ip, uint16_t port) {
+static int tcp_listen(const std::string& id, const char* ip, uint16_t port, bool resident) {
     const auto base = prefix(id);
     Channel tail_tx(base + "-2_TX", true), tail_rx(base + "-2_RX", true);
     Winsock winsock;
@@ -94,12 +112,13 @@ static int tcp_listen(const std::string& id, const char* ip, uint16_t port) {
     peer.send_bytes(id.data(), id.size());
     ready();
 
-    Transfer transfer;
+    Transfer transfer(resident);
     std::vector<uint8_t> payload(capacity);
     peer.receive_timeout(startup_timeout);
     for (;;) {
+        if (resident) peer.receive_timeout(transfer.active ? frame_timeout : 0);
         const auto request = peer.receive_frame(payload.data(), payload.size());
-        if (transfer.count == 0) peer.receive_timeout(frame_timeout);
+        if (!resident && transfer.count == 0) peer.receive_timeout(frame_timeout);
         transfer.check_request(request);
         tail_rx.send(request, payload.data());
         const auto reply = tail_tx.receive(payload.data(), reply_room(request));
@@ -109,7 +128,7 @@ static int tcp_listen(const std::string& id, const char* ip, uint16_t port) {
     }
 }
 
-static int tcp_connect(const std::string& id, const char* ip, uint16_t port) {
+static int tcp_connect(const std::string& id, const char* ip, uint16_t port, bool resident) {
     const auto base = prefix(id);
     Channel head_tx(base + "-1_TX", true), head_rx(base + "-1_RX", true);
     Winsock winsock;
@@ -120,10 +139,11 @@ static int tcp_connect(const std::string& id, const char* ip, uint16_t port) {
     check_session(peer, id);
     ready();
 
-    Transfer transfer;
+    Transfer transfer(resident);
     std::vector<uint8_t> payload(capacity);
     for (;;) {
-        const auto request = head_tx.receive(payload.data(), payload.size(), transfer.count == 0 ? startup_timeout : frame_timeout);
+        const DWORD wait = resident && !transfer.active ? INFINITE : transfer.count == 0 ? startup_timeout : frame_timeout;
+        const auto request = head_tx.receive(payload.data(), payload.size(), wait);
         transfer.check_request(request);
         peer.send_frame(request, payload.data());
         const auto reply = peer.receive_frame(payload.data(), reply_room(request));
@@ -169,8 +189,11 @@ int main(int argc, char** argv) try {
     if (argc == 3 && std::string(argv[1]) == "local") return local(argv[2]);
     if (argc == 4 || argc == 5) {
         const char* ip = argc == 5 ? argv[4] : "127.0.0.1";
-        if (std::string(argv[1]) == "tcp-listen") return tcp_listen(argv[2], ip, port_number(argv[3], true));
-        if (std::string(argv[1]) == "tcp-connect") return tcp_connect(argv[2], ip, port_number(argv[3], false));
+        const std::string operation = argv[1];
+        if (operation == "tcp-listen" || operation == "tcp-listen-resident")
+            return tcp_listen(argv[2], ip, port_number(argv[3], true), operation == "tcp-listen-resident");
+        if (operation == "tcp-connect" || operation == "tcp-connect-resident")
+            return tcp_connect(argv[2], ip, port_number(argv[3], false), operation == "tcp-connect-resident");
     }
     throw std::runtime_error("Usage: strata_bridge local RUN_ID | tcp-listen RUN_ID PORT [IPV4] | tcp-connect RUN_ID PORT [IPV4] | check");
 } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }

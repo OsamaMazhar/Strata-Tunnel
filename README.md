@@ -4,9 +4,11 @@ Strata Tunnel runs one Qwen3.8-Flash-Next model across two Windows CUDA hosts.
 Each worker holds a contiguous range of layers, including its own KV and
 expert cache. The patched Strata engine exchanges data over local shared
 memory with the bridge, which sends the activations and verification results
-over direct TCP. The 5070 runs DFlash2 and layers 0–23. The 3060 verifies the
-result through layers 24–47 and returns the target token IDs and the accepted
-rows' DFlash2 features.
+over direct TCP. The [resident vision API](#dual-host-vision-api) serves
+Q4_K_XL with a fixed 31/17 split and a separate monitoring endpoint. In the
+DFlash2 benchmark, the 5070 runs DFlash2 and layers 0–23. The 3060 verifies
+the result through layers 24–47 and returns the target token IDs and the
+accepted rows' DFlash2 features.
 
 The runnable preset covers one greedy request using the Flash-Next
 UD-IQ3_XXS-v31 snapshot, the default 24/24 cut, and the Qwen CUDA engine from
@@ -113,6 +115,14 @@ A separate management host can run its own dashboard with
 `--viewer-only --peer "5070=http://HEAD_IP:8765" --peer "3060=http://TAIL_IP:8765"`.
 In that mode allow the management host's address on both node monitors.
 
+For a resident pair, the head can also collect tail telemetry over the same
+SSH connection used to start it. Open `http://HEAD_IP:8765/` from the client
+and use `/api/cluster` for the JSON snapshot.
+
+```powershell
+python .\monitor.py --name 'RTX 5070' --bind $headIp --allow-client $viewerIp --ssh-connection .\.local\connection.json
+```
+
 ### Longer requests
 
 Use `--workload FILE --spec-width 1` on both hosts to measure a real prompt
@@ -133,6 +143,62 @@ tokens, including 437 thinking tokens, and stopped at EOS before the
 16,384-token cap. Decode averaged 29.21 tok/s, and both workers reported
 zero expert file reads during the request.
 [Long-request report](artifacts/qwen-tcp-relay/bccf7235eafc4efa825b9c47b335f21b/relay.json).
+
+Pass `--ple-table PATH` to each stage to use a standalone Engram from the same
+model revision. Both hosts must use the same table variant. The launcher still
+uses the original model receipt and source shards for the other weights.
+
+`run-qwen-dual.py` is the launcher for the 5070/3060 installation with Q4_K_XL
+v31 and the verified Q8_0 Engram. It submits the tail through the registered
+3060 queue and starts the head after the tail confirms expert residency. The
+launcher pins the expert ranking and writes an independent ranked profile for
+each stage. The 5070 holds 1,880 GPU experts from layers 0–30, and the 3060
+holds 2,150 GPU experts from layers 31–47. Each stage requires all of its
+remaining experts in RAM and checks the layout before generation. The LocalLlama
+launcher reads the local installation settings from
+`runtime/strata-launcher/tunnel.json`. Each launch runs one text request. Use
+`--prompt-file` for multiline input or `--smoke` for the short startup check.
+
+### Dual-host vision API
+
+The API loads both Qwen stages at startup and reuses the same processes for
+successive requests. It uses the Q4_K_XL v31 model revision above, a verified
+Q8_0 Engram, 131,072 context cells, the fixed 31/17 split, and greedy
+generation. Each request resets KV, recurrent and Engram history before
+processing the supplied conversation. The v31 BF16 projector encodes images
+on the head host's CPU. The tail receives the position grid and boundary
+activations.
+
+1. Build both engines using the commands above and install the Python
+   dependencies with `python -m pip install -r upstream/terminal/requirements.txt`
+   on the head. The tail needs Python on its SSH account's PATH, CUDA runtime
+   DLLs, and a Windows OpenSSH server with SFTP and a trusted ED25519 host key.
+   Allow the layer bridge port on the tail from the head's address.
+2. Prepare the matching model pack, shards and receipt on both hosts. Put the
+   Q8_0 Engram on each host and the v31 vision encoder files on the head.
+   The Engram is 54,400,261,312 bytes. Its expected SHA-256 is
+   `e3d76a2747c1fe53e3420d1bb7fd9593aafd03035fee4926317db80ad5c5296a`.
+   After verifying the size and hash on each host, write a `<table>.verified.json`
+   containing `bytes`, `sha256` in lowercase, and the verified file's modification
+   time. Use `mtime_ns` from Python's `Path.stat().st_mtime_ns` on the head and
+   `mtime_ticks` from PowerShell's `LastWriteTimeUtc.Ticks` on the tail.
+3. Copy [the tunnel config](examples/tunnel.example.json) and
+   [the SSH config](examples/connection.example.json) into `.local/` as
+   `tunnel.json` and `connection.json`. Replace the example addresses and paths.
+   The head deploys the tail engine, bridge and profile over SSH. Keep the
+   tail's model files in place before starting the API.
+
+```powershell
+python .\serve-qwen-dual.py --config .\.local\tunnel.json
+Invoke-RestMethod http://127.0.0.1:8080/v1/models
+```
+
+The API listens on loopback and provides OpenAI-compatible chat completions,
+including SSE, tool calls, and `image_url` data URLs. The model ID is
+`qwen3.8-flash-next-q4-k-xl-v31-q8-0-dual-vision`. A LAN client such as OMP
+can connect through a LAN relay on the head. Keep the monitor on its own port
+using the command above. In a LocalLlama installation with the companion
+launcher integration, select **LAN 转发 → 双机视觉 API（固定档）** on the head.
 
 ### Repository contents
 

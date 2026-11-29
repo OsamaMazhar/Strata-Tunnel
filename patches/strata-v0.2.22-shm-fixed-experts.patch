@@ -1,0 +1,39 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -9531,12 +9531,35 @@
+                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
+         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
+         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
++#ifdef STRATA_TUNNEL_WORKER
++        uint32_t tunnel_gpu_experts = 0;
++        if (const char* count = tunnel_role ? std::getenv("STRATA_TUNNEL_FIXED_GPU_EXPERTS") : nullptr) {
++            try {
++                tunnel_gpu_experts = strata_tunnel::number(count);
++                strata_tunnel::require(tunnel_stage_cache && tunnel_gpu_experts > 0 &&
++                                       tunnel_gpu_experts <= profile.size(), "Invalid fixed stage GPU expert count");
++            } catch (const std::exception& error) {
++                std::fprintf(stderr, "strata SHM cache: %s\n", error.what());
++                return 1;
++            }
++        }
++#endif
+         for (const auto& pr : profile) {
++#ifdef STRATA_TUNNEL_WORKER
++            if (tunnel_gpu_experts && sized_slots.size() == tunnel_gpu_experts) break;
++#endif
+             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
+             if (used + b > cap) break;
+             used += b;
+             sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+         }
++#ifdef STRATA_TUNNEL_WORKER
++        if (tunnel_gpu_experts && sized_slots.size() != tunnel_gpu_experts) {
++            std::fprintf(stderr, "strata SHM cache: fixed profile needs %u GPU experts; only %zu fit the VRAM budget\n",
++                         tunnel_gpu_experts, sized_slots.size());
++            return 1;
++        }
++#endif
+         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
+         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
+         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())

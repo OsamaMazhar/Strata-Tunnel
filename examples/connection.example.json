@@ -1,0 +1,6 @@
+{
+  "host": "192.0.2.20",
+  "user": "inference",
+  "identityFile": "C:/Users/operator/.ssh/strata_tail_ed25519",
+  "knownHostsFile": "C:/Users/operator/.ssh/strata_known_hosts"
+}

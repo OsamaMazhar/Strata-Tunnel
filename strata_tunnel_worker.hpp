@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -43,6 +44,70 @@ inline LayerSpan owned_layers(const char* role, int layers) {
     return head ? LayerSpan{0, static_cast<int>(cut)} : LayerSpan{static_cast<int>(cut), layers};
 }
 
+class VisionPrompt {
+    static constexpr int32_t image_pad = 248056;
+    std::vector<int32_t> image_rows_;
+    std::vector<float> embeddings_;
+    size_t width_ = 0;
+
+public:
+    void load(const char* grid_path, const char* embeddings_path, size_t width, std::vector<int32_t>& rope) {
+        std::ifstream grids(grid_path, std::ios::binary);
+        load(grids, embeddings_path, width, rope);
+    }
+
+    void load(std::istream& grids, const char* embeddings_path, size_t width, std::vector<int32_t>& rope) {
+        embeddings_.clear();
+        uint32_t header[3]{};
+        require(grids.read(reinterpret_cast<char*>(header), sizeof header) && header[0] == 0x314c5056 &&
+                header[1] > 0 && header[1] < rope.size() / 3 && header[2] > 0 && header[2] <= 64,
+                "Invalid tunnel vision grid header");
+        width_ = width;
+        image_rows_.assign(header[1], -1);
+        std::ifstream embeddings;
+        if (embeddings_path) {
+            embeddings.open(embeddings_path, std::ios::binary);
+            require(embeddings.good(), "Cannot open the tunnel vision embeddings");
+        }
+        size_t cell = 0, row = 0;
+        int32_t position = 0;
+        for (uint32_t i = 0; i < header[2]; ++i) {
+            uint32_t grid[3]{};
+            require(static_cast<bool>(grids.read(reinterpret_cast<char*>(grid), sizeof grid)), "Truncated tunnel vision grid");
+            const uint64_t rows = static_cast<uint64_t>(grid[1]) * grid[2];
+            require(grid[0] >= cell && rows > 0 && rows <= 16384 && grid[0] + rows < header[1],
+                    "Invalid tunnel vision grid range");
+            for (; cell < grid[0]; ++cell, ++position)
+                rope[cell * 3] = rope[cell * 3 + 1] = rope[cell * 3 + 2] = position;
+            if (embeddings_path) {
+                uint32_t image[5]{};
+                require(embeddings.read(reinterpret_cast<char*>(image), sizeof image) && image[0] == 0x31455653 &&
+                        image[1] == rows && image[2] == grid[1] && image[3] == grid[2] && image[4] == width,
+                        "Vision embeddings do not match the tunnel grid");
+                embeddings_.resize((row + rows) * width);
+                require(static_cast<bool>(embeddings.read(reinterpret_cast<char*>(embeddings_.data() + row * width),
+                                                          rows * width * sizeof(float))), "Truncated tunnel vision embeddings");
+            }
+            for (size_t j = 0; j < rows; ++j, ++cell, ++row) {
+                image_rows_[cell] = static_cast<int32_t>(row);
+                rope[cell * 3] = position;
+                rope[cell * 3 + 1] = position + static_cast<int32_t>(j / grid[1]);
+                rope[cell * 3 + 2] = position + static_cast<int32_t>(j % grid[1]);
+            }
+            position += static_cast<int32_t>(std::max(grid[1], grid[2]));
+        }
+        require(grids.peek() == EOF && (!embeddings_path || embeddings.peek() == EOF), "Unexpected data after tunnel vision records");
+        for (; cell < rope.size() / 3; ++cell, ++position)
+            rope[cell * 3] = rope[cell * 3 + 1] = rope[cell * 3 + 2] = position;
+    }
+
+    const float* embedding(uint32_t position, int32_t token) const {
+        const int32_t row = position < image_rows_.size() ? image_rows_[position] : -1;
+        require((row >= 0) == (token == image_pad), "Image token does not match the tunnel vision grid");
+        return row >= 0 && !embeddings_.empty() ? embeddings_.data() + static_cast<size_t>(row) * width_ : nullptr;
+    }
+};
+
 class Worker {
     static bool is_head(const std::string& role) {
         require(role == "head" || role == "tail", "Invalid SHM worker role");
@@ -76,9 +141,10 @@ class Worker {
             start = comma + 1;
         }
     }
-    std::vector<int32_t> read_prompt(uint32_t& generate, StopPolicy* stop = nullptr) const {
+    std::vector<int32_t> read_prompt(uint32_t& generate, StopPolicy* stop = nullptr, const std::string* command = nullptr) const {
         std::string line, verb, count, sampling, ids;
-        require(static_cast<bool>(std::getline(std::cin, line)), "Missing SHM generation request");
+        if (command) line = *command;
+        else require(static_cast<bool>(std::getline(std::cin, line)), "Missing SHM generation request");
         std::istringstream input(line);
         require((input >> verb >> count >> sampling >> ids) && verb == "GEN" && sampling == "temperature=0",
                 "Expected GEN <length> temperature=0 [hold=N:ID] [eos=ID,...] <id,id,...>");
@@ -114,10 +180,10 @@ class Worker {
         tx_.send(frame(Kind::finished, cut_, steps_, -1, 0), nullptr);
     }
     bool valid_id(int32_t id) const { return id >= 0 && static_cast<uint32_t>(id) < vocab_; }
-    template<class Step> void lead(Step& step) {
+    template<class Step> void lead(Step& step, const std::string* command = nullptr) {
         uint32_t generate = 0;
         StopPolicy stop;
-        const auto prompt = read_prompt(generate, &stop);
+        const auto prompt = read_prompt(generate, &stop, command);
         int32_t picked = -1;
         uint32_t generated = 0, thought = 0;
         bool thinking = stop.budget != 0, forced = false, eos = false;
@@ -292,7 +358,7 @@ public:
         if (layer < begin() || layer >= end()) outside_ = true;
         else seen_[static_cast<size_t>(layer)] = 1;
     }
-    template<class Cache, class Source, class Session> int run_session(const Cache& cache, const Source& source, int64_t experts, Session session) {
+    template<class Cache, class Source> void announce(const Cache& cache, const Source& source, int64_t experts) {
         const char* role = head_ ? "head" : "tail";
         uint32_t gpu[2]{}, ram[2]{};
         for (uint32_t layer = 0; layer < layers_; ++layer) {
@@ -303,20 +369,91 @@ public:
             }
         }
         std::printf("SHM_CACHE %u %u %u %u %llu\n", gpu[0], gpu[1], ram[0], ram[1], static_cast<unsigned long long>(source.resident_bytes()));
-        std::vector<uint64_t> read_bytes;
-        read_bytes.reserve(context_);
         size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
             std::printf("SHM_VRAM %zu %zu\n", free_bytes, total_bytes);
         std::printf("SHM_READY %s %lu %u %u %u\n", role, GetCurrentProcessId(), begin(), end(), bytes_); std::fflush(stdout);
-        session(read_bytes);
+    }
+    void report(const std::vector<uint64_t>& read_bytes) const {
+        const char* role = head_ ? "head" : "tail";
         std::printf("SHM_FILE_BYTES");
         for (const uint64_t bytes : read_bytes) std::printf(" %llu", static_cast<unsigned long long>(bytes));
         std::printf("\n");
         std::printf("SHM_DONE %s %lu %u %u %u %u %llu\n", role, GetCurrentProcessId(), begin(), end(),
                     static_cast<unsigned>(std::count(seen_.begin(), seen_.end(), uint8_t{1})), steps_, static_cast<unsigned long long>(steps_) * bytes_);
         std::fflush(stdout);
+    }
+    template<class Cache, class Source, class Session> int run_session(const Cache& cache, const Source& source, int64_t experts, Session session) {
+        announce(cache, source, experts);
+        std::vector<uint64_t> read_bytes;
+        read_bytes.reserve(context_);
+        session(read_bytes);
+        report(read_bytes);
         return 0;
+    }
+    template<class Cache, class Source, class Prepare, class Step>
+    int run_resident(const Cache& cache, const Source& source, int64_t experts, Prepare prepare, Step step) {
+        announce(cache, source, experts);
+        std::vector<uint64_t> read_bytes;
+        read_bytes.reserve(context_);
+        const auto measured = [&](int32_t input, uint32_t position) {
+            const uint64_t before = source.file_read_bytes();
+            const int32_t picked = step(input, position);
+            read_bytes.push_back(source.file_read_bytes() - before);
+            return picked;
+        };
+        constexpr size_t max_grid = 12 + 64 * 12;
+        for (;;) {
+            steps_ = 0;
+            outside_ = false;
+            std::fill(seen_.begin(), seen_.end(), 0);
+            read_bytes.clear();
+            if (head_) {
+                std::string command;
+                if (!std::getline(std::cin, command) || command == "QUIT") {
+                    const auto stop = frame(Kind::shutdown, cut_, 0, -1, 0);
+                    tx_.send(stop, nullptr);
+                    check_reply(stop, rx_.receive(nullptr, 0));
+                    return 0;
+                }
+                const auto first = command.find('\t');
+                const auto second = first == std::string::npos ? first : command.find('\t', first + 1);
+                require(second != std::string::npos, "Expected a grid, embeddings and GEN command");
+                const auto grid_file = command.substr(0, first);
+                const auto embeddings = command.substr(first + 1, second - first - 1);
+                const auto generation = command.substr(second + 1);
+                require(grid_file.empty() == embeddings.empty(), "Vision needs both a grid and embeddings");
+                std::string grid;
+                if (!grid_file.empty()) {
+                    std::ifstream file(grid_file, std::ios::binary);
+                    char raw[max_grid + 1]{};
+                    file.read(raw, sizeof raw);
+                    const auto size = file.gcount();
+                    require(size > 0 && size <= max_grid && file.eof(), "Invalid resident vision grid file");
+                    grid.assign(raw, static_cast<size_t>(size));
+                }
+                prepare(grid, embeddings.empty() ? nullptr : embeddings.c_str());
+                const auto begin = frame(Kind::begin, cut_, 0, -1, static_cast<uint32_t>(grid.size()));
+                tx_.send(begin, grid.data());
+                check_reply(begin, rx_.receive(nullptr, 0));
+                std::puts("SHM_REQUEST"); std::fflush(stdout);
+                lead(measured, &generation);
+            } else {
+                char raw[max_grid]{};
+                const auto begin = rx_.receive(raw, sizeof raw, INFINITE);
+                require(begin.cut == cut_ && (begin.kind == Kind::begin || begin.kind == Kind::shutdown),
+                        "Wrong resident request boundary");
+                if (begin.kind == Kind::shutdown) {
+                    tx_.send(frame(Kind::stopped, cut_, 0, -1, 0), nullptr);
+                    return 0;
+                }
+                prepare(std::string(raw, begin.bytes), nullptr);
+                std::puts("SHM_REQUEST"); std::fflush(stdout);
+                tx_.send(frame(Kind::begun, cut_, 0, -1, 0), nullptr);
+                follow(measured);
+            }
+            report(read_bytes);
+        }
     }
     template<class Cache, class Source, class Step> int run(const Cache& cache, const Source& source, int64_t experts, Step step) {
         return run_session(cache, source, experts, [&](auto& read_bytes) {

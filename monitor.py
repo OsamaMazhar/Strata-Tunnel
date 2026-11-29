@@ -6,12 +6,14 @@ import csv
 import ctypes
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import subprocess
+import sys
 import threading
 import time
 from urllib.error import URLError
@@ -24,6 +26,7 @@ STAGE_FIELDS = (
     'requested_tokens', 'generated_tokens', 'reasoning_budget_tokens',
     'draft', 'ttft_ms', 'decode_tokens_s', 'expert_gpu_slots', 'expert_ram_slots', 'expert_ram_bytes',
     'expert_file_bytes', 'forward_payload_bytes', 'reverse_payload_bytes', 'drafts_proposed', 'drafts_accepted',
+    'worker_pid', 'requests_served',
 )
 SAMPLE_SECONDS = 2
 MAX_NODE_BYTES = 64 * 1024
@@ -55,15 +58,19 @@ def gpu_sample(index):
             capture_output=True, text=True, timeout=2, check=True,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
-        name, load, used, total, temperature = next(csv.reader(result.stdout.splitlines(), skipinitialspace=True))
-        try:
-            degrees = int(float(temperature))
-        except (ValueError, OverflowError):
-            degrees = None
-        return {'name': name, 'load_pct': int(load), 'used_mib': int(used), 'total_mib': int(total),
-                'temperature_c': degrees}
+        return parse_gpu(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError, StopIteration):
         return None
+
+
+def parse_gpu(csv_text):
+    name, load, used, total, temperature = next(csv.reader(csv_text.splitlines(), skipinitialspace=True))
+    try:
+        degrees = int(float(temperature))
+    except (ValueError, OverflowError):
+        degrees = None
+    return {'name': name, 'load_pct': int(load), 'used_mib': int(used), 'total_mib': int(total),
+            'temperature_c': degrees}
 
 
 def stages_in(directory):
@@ -96,6 +103,53 @@ class Node:
         return {'name': self.name, 'online': True, **self.sample, 'stages': stages_in(self.state_dir)}
 
 
+class SshNode:
+    """Sample the registered worker once for all dashboard viewers."""
+
+    SAMPLE = """
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $gpu = nvidia-smi -i 0 --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits
+    $os = Get-CimInstance Win32_OperatingSystem
+    $statePath = Join-Path $env:LOCALAPPDATA 'StrataTunnel/monitor/tail.json'
+    $state = $null
+    if (Test-Path -LiteralPath $statePath) {
+        try { $state = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json } catch {}
+    }
+    @{ gpu = ($gpu | Select-Object -First 1); total = $os.TotalVisibleMemorySize;
+       free = $os.FreePhysicalMemory; stage = $state } | ConvertTo-Json -Depth 6 -Compress
+    """
+
+    def __init__(self, name, connection):
+        self.name = name
+        self.connection = json.loads(connection.read_text(encoding='utf-8-sig'))
+        self.remote = runpy.run_path(str(Path(__file__).with_name('run-qwen-dual.py')))['remote']
+        self.sample = self.offline()
+        threading.Thread(target=self.poll, name='monitor-ssh-sample', daemon=True).start()
+
+    def offline(self):
+        return {'name': self.name, 'online': False, 'gpu': None, 'ram': None, 'stages': [], 'sampled_at': None}
+
+    def poll(self):
+        while True:
+            try:
+                data = json.loads(self.remote(self.connection, self.SAMPLE))
+                total, free = int(data['total']), int(data['free'])
+                stage = data.get('stage')
+                stages = []
+                if isinstance(stage, dict) and stage.get('role') == 'tail':
+                    stages.append({key: stage[key] for key in STAGE_FIELDS if key in stage})
+                self.sample = {'name': self.name, 'online': True, 'sampled_at': time.time(),
+                               'gpu': parse_gpu(data['gpu']), 'ram': {'total_bytes': total * 1024,
+                                                                    'used_bytes': (total - free) * 1024},
+                               'stages': stages}
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
+                self.sample = self.offline()
+            time.sleep(SAMPLE_SECONDS * 2)
+
+    def snapshot(self):
+        return self.sample
+
+
 def fetch_peer(peer):
     name, origin = peer
     try:
@@ -109,7 +163,7 @@ def fetch_peer(peer):
         return {'name': name, 'online': False, 'gpu': None, 'ram': None, 'stages': []}
 
 
-def request_handler(node, peers, allowed, html):
+def request_handler(node, peers, allowed, html, ssh_peer=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -127,7 +181,7 @@ def request_handler(node, peers, allowed, html):
 
         def do_GET(self):
             source = IPv4Address(self.client_address[0])
-            if not source.is_loopback and source not in allowed:
+            if not source.is_loopback and not any(source in network for network in allowed):
                 self.send_error(403)
                 return
             if self.path == '/':
@@ -136,6 +190,8 @@ def request_handler(node, peers, allowed, html):
                 self.send_json(node.snapshot())
             elif self.path == '/api/cluster':
                 nodes = [node.snapshot()] if node is not None else []
+                if ssh_peer is not None:
+                    nodes.append(ssh_peer.snapshot())
                 if peers:
                     with ThreadPoolExecutor(max_workers=len(peers)) as pool:
                         nodes.extend(pool.map(fetch_peer, peers))
@@ -151,6 +207,13 @@ def ipv4(text):
         return IPv4Address(text)
     except ValueError as error:
         raise argparse.ArgumentTypeError('Expected a numeric IPv4 address') from error
+
+
+def client_network(text):
+    try:
+        return IPv4Network(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('Expected an IPv4 address or network') from error
 
 
 def peer_address(text):
@@ -173,8 +236,11 @@ def main():
     parser.add_argument('--name', default=socket.gethostname())
     parser.add_argument('--bind', type=ipv4, default=IPv4Address('127.0.0.1'))
     parser.add_argument('--port', type=int, default=8765)
-    parser.add_argument('--allow-client', action='append', type=ipv4, default=[])
+    parser.add_argument('--allow-client', action='append', type=client_network, default=[])
     parser.add_argument('--peer', action='append', type=peer_address, default=[], metavar='NAME=http://IP:PORT')
+    parser.add_argument('--ssh-peer-name', default='RTX 3060')
+    parser.add_argument('--ssh-connection', type=Path, help='registered worker connection for live telemetry')
+    parser.add_argument('--stop-with-stdin', action='store_true', help='stop when the parent closes standard input')
     parser.add_argument('--viewer-only', action='store_true', help='show only the configured peer nodes')
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--state-dir', type=Path,
@@ -184,13 +250,20 @@ def main():
         parser.error('Invalid port or GPU index')
     if not options.bind.is_loopback and not options.allow_client:
         parser.error('A LAN bind requires at least one --allow-client address')
-    if options.viewer_only and not options.peer:
-        parser.error('--viewer-only requires at least one --peer')
+    if options.viewer_only and not (options.peer or options.ssh_connection):
+        parser.error('--viewer-only requires --peer or --ssh-connection')
 
     html = Path(__file__).with_name('monitor-dashboard.html').read_bytes()
+    ssh_peer = SshNode(options.ssh_peer_name, options.ssh_connection) if options.ssh_connection else None
     handler = request_handler(None if options.viewer_only else Node(options), options.peer,
-                              set(options.allow_client), html)
+                              set(options.allow_client), html, ssh_peer)
     with ThreadingHTTPServer((str(options.bind), options.port), handler) as server:
+        if options.stop_with_stdin:
+            def stop_at_eof():
+                sys.stdin.read()
+                server.shutdown()
+
+            threading.Thread(target=stop_at_eof, name='monitor-parent', daemon=True).start()
         print(f'MONITOR http://{options.bind}:{server.server_port}', flush=True)
         try:
             server.serve_forever()

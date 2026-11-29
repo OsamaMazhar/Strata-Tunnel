@@ -1,0 +1,25 @@
+{
+  "connection": ".local/connection.json",
+  "bridge_port": 55009,
+  "tail_engine_file": "artifacts/shm-engine-sm86/strata.exe",
+  "head": {
+    "model_root": "D:/Models/Qwen-Flash-Next-Q4_K_XL-v31",
+    "engine": "artifacts/shm-engine/strata.exe",
+    "bridge": "artifacts/shm-tools/strata_bridge.exe",
+    "runtime_dir": "C:/CUDA/bin",
+    "profile": "upstream/terminal/data/expert-profile.bin",
+    "ple_table": "D:/Models/Engram/Qwen-v31-PLE-Q8_0.gguf"
+  },
+  "tail": {
+    "model_root": "C:/Models/Qwen-Flash-Next-Q4_K_XL-v31",
+    "runtime_dir": "C:/CUDA/bin",
+    "ple_table": "C:/Models/Engram/Qwen-v31-PLE-Q8_0.gguf"
+  },
+  "vision": {
+    "exe": "C:/Strata/strata-vision.exe",
+    "mmproj": "D:/Models/Vision/mmproj-v31-BF16.gguf",
+    "model": "D:/Models/Vision/Qwen-v31-tokenizer.gguf",
+    "max_tokens": 300,
+    "threads": 4
+  }
+}

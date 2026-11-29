@@ -1,6 +1,7 @@
 /artifacts/
 /upstream/
 /.vscode/
+/.local/
 /models/
 __pycache__/
 *.gguf

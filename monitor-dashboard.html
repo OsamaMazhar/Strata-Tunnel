@@ -138,7 +138,7 @@
   }
   async function refresh() {
     try {
-      const response = await fetch('/api/cluster', {cache: 'no-store'});
+      const response = await fetch('api/cluster', {cache: 'no-store'});
       if (!response.ok) throw new Error(response.status);
       const {nodes} = await response.json();
       view.replaceChildren(...nodes.map(nodeCard));
