@@ -1,0 +1,33 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -7658,6 +7658,31 @@
+     // the experts no GPU holds over ALL the layers (with CUDA0's share alone, a copy that did not fit kept only layers
+     // 0..K-1's experts and read every later layer's from the files)
+     std::vector<std::pair<int32_t, int32_t>> profile_all;
++#ifdef STRATA_TUNNEL_WORKER
++    const char* tunnel_role = std::getenv("STRATA_TUNNEL_ROLE");
++    const char* tunnel_scope = std::getenv("STRATA_TUNNEL_CACHE_SCOPE");
++    int tunnel_lo = 0, tunnel_hi = static_cast<int>(g.n_layers);
++    bool tunnel_stage_cache = false;
++    if (tunnel_role) {
++        try {
++            const auto span = strata_tunnel::owned_layers(tunnel_role, static_cast<int>(g.n_layers));
++            tunnel_lo = span.begin;
++            tunnel_hi = span.end;
++            tunnel_stage_cache = tunnel_scope && std::strcmp(tunnel_scope, "stage") == 0;
++            strata_tunnel::require(!tunnel_scope || tunnel_stage_cache || std::strcmp(tunnel_scope, "global") == 0, "Invalid SHM cache scope");
++            if (tunnel_stage_cache) {
++                strata_tunnel::require(!multi_gpu && !profile.empty() && o.resident_budget > 0 && o.no_prefill_borrow && !o.expert_cache_per_layer && o.adapt_every == 0,
++                                       "Stage cache needs a ranked profile, fixed RAM budget, one GPU, no borrowing, per-layer quotas or swaps");
++                profile.erase(std::remove_if(profile.begin(), profile.end(), [&](const auto& pair) {
++                    return pair.first < tunnel_lo || pair.first >= tunnel_hi;
++                }), profile.end());
++                strata_tunnel::require(!profile.empty(), "The expert profile has no pairs in this worker's layer range");
++            }
++        } catch (const std::exception& error) { std::fprintf(stderr, "strata SHM cache: %s\n", error.what()); return 1; }
++    }
++#endif
+     if (multi_gpu) {
+         profile_all = profile;
+         std::vector<std::pair<int32_t, int32_t>> mine;

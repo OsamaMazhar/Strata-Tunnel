@@ -1,0 +1,171 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,6 @@
+ #include "strata/core/logit_bias.hpp"
++#ifdef STRATA_TUNNEL_WORKER
++#include "strata_tunnel_worker.hpp"
++#endif
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+ //
+@@ -13485,6 +13488,160 @@
+             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
+         }
++#ifdef STRATA_TUNNEL_WORKER
++        if (const char* role = std::getenv("STRATA_TUNNEL_ROLE")) {
++            try {
++                const bool dflash = std::getenv("STRATA_TUNNEL_DRAFT_TAPS") != nullptr;
++                const bool mtp_draft = std::getenv("STRATA_TUNNEL_DRAFT_MTP") != nullptr;
++                const bool speculate = dflash || mtp_draft;
++                const bool head = std::strcmp(role, "head") == 0;
++                strata_tunnel::require(n_stages == 1 && o.batch == 0 && !(dflash && mtp_draft) &&
++                    use_mtp == (mtp_draft && head) && use_df2 == (dflash && head) &&
++                    o.suffix_draft == 0 && o.lookup_chain == 0 && o.lookup_max_t == 0 && o.pcie_frac == 0.0,
++                    "SHM workers require one device, no batch or lookup, --pcie-frac 0, and a single drafter on the head");
++                const int width = speculate ? o.spec : 1;
++                strata_tunnel::require(!speculate || (width >= 2 && width <= (int) strata_tunnel::max_window),
++                    "Speculative tunnel needs a window width from 2 to 8");
++                strata_tunnel::Worker worker(role, static_cast<uint32_t>(g.n_layers),
++                    static_cast<size_t>(strata::core::Verifier::handoff_floats(g)) * sizeof(float),
++                    static_cast<uint32_t>(o.max_context), static_cast<uint32_t>(n_vocab), width);
++                strata::core::Verifier local;
++                local.set_stage(worker.begin(), worker.end(), worker.incoming(), worker.outgoing());
++                if (speculate) local.set_handoff_rows(width);
++#if defined(STRATA_HAVE_DFLASH2)
++                std::vector<int> taps;
++                size_t head_tap_count = 0;
++                if (dflash) {
++                    taps = strata_tunnel::draft_taps(static_cast<int>(g.n_layers));
++                    const auto boundary = std::lower_bound(taps.begin(), taps.end(), static_cast<int>(head ? worker.end() : worker.begin()));
++                    head_tap_count = boundary - taps.begin();
++                    if (head) {
++                        strata_tunnel::require(taps == df2.tap_layers(), "The two stages disagree with the DFlash2 pack's taps");
++                        local.set_taps(std::vector<int>(taps.cbegin(), taps.cbegin() + head_tap_count));
++                        df2.set_max_drafts(width - 1);
++                        if (!df2.bind(wt, &native_head, df2_vocab_path(), err) || !df2.prepare(df2.landing(), err))
++                            throw std::runtime_error(err);
++                    } else {
++                        local.set_taps(std::vector<int>(taps.cbegin() + head_tap_count, taps.cend()));
++                    }
++                }
++#else
++                strata_tunnel::require(!dflash, "This build has no DFlash2");
++#endif
++                if (!local.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(2, width), err))
++                    throw std::runtime_error(err);
++                local.set_split(o.spec_split);
++                local.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
++                local.set_head_sampling(false);
++                drive.d.plan = local.plan_sink();
++                drive.d.pcie_num = 0;
++                struct AuditedPool { strata_tunnel::Worker* worker; void* drive; } pool_ctx{&worker, &drive};
++                const auto dispatch = +[](void* ctx, const float* rows, const int32_t* ids, int64_t count,
++                                          int64_t top_k, float* misses, int64_t layer) {
++                    auto* pool = static_cast<AuditedPool*>(ctx);
++                    pool->worker->observe(layer);
++                    drive_pool_multi_invariant(pool->drive, rows, ids, count, top_k, misses, layer);
++                };
++                const auto verify = [&](const int32_t* tokens, int rows, uint32_t pos, int32_t* picks) {
++                    drive.d.failed = false;
++                    drive.d.layers = 0;
++                    drive.d.experts = 0;
++                    if (!local.run(rows, tokens, pos, dispatch, &pool_ctx, picks, err) || drive.d.failed)
++                        throw std::runtime_error(drive.d.failed && drive.d.fail ? drive.d.fail : err);
++                };
++                const auto commit = [&](int keep) {
++                    if (!local.commit(keep, err) || !local.wait_commit(err)) throw std::runtime_error(err);
++                };
++                const auto check_copy = [](cudaError_t result) {
++                    if (result != cudaSuccess) throw std::runtime_error(std::string("SHM draft feedback: ") + cudaGetErrorString(result));
++                };
++                if (mtp_draft) {
++                    const size_t row_bytes = static_cast<size_t>(g.hc * g.n_embd) * sizeof(float);
++                    std::unique_ptr<float, decltype(&cudaFree)> residual(nullptr, cudaFree);
++                    if (head) {
++                        float* allocation = nullptr;
++                        check_copy(cudaMalloc(reinterpret_cast<void**>(&allocation), width * row_bytes));
++                        residual.reset(allocation);
++                        if (!mtp.bind(wt, &native_head, residual.get(), err)) throw std::runtime_error(err);
++                    }
++                    const auto feedback = [&](void* dest, int keep) {
++                        check_copy(cudaMemcpy(dest, local.final_R_all(), keep * row_bytes, cudaMemcpyDeviceToHost));
++                    };
++                    const auto draft = [&](const strata_tunnel::Window& window, int rows, uint32_t pos, const void* returned,
++                                           strata_tunnel::Verdict& verdict) {
++                        check_copy(cudaMemcpy(residual.get(), returned, verdict.keep * row_bytes, cudaMemcpyHostToDevice));
++                        check_copy(cudaStreamSynchronize(nullptr));
++                        if (window.remaining <= verdict.keep + 1) {
++                            const auto* next = window.remaining == 0 ? &window.next_prompt : verdict.picks;
++                            if (!mtp.prefill(residual.get(), next, verdict.keep, pos, err)) throw std::runtime_error(err);
++                            return;
++                        }
++                        const auto cap = std::min<uint32_t>(width - 1, window.remaining - verdict.keep - 1);
++                        mtp.set_max_drafts(cap);
++                        float probs[strata_tunnel::max_window]{};
++                        int produced = 0;
++                        if (!mtp.draft_long(rows, verdict.picks, pos, verdict.keep - 1, verdict.drafts, err, probs,
++                                            static_cast<float>(o.spec_min_p), &produced))
++                            throw std::runtime_error(err);
++                        while (verdict.proposals < cap && verdict.proposals < static_cast<uint32_t>(produced) &&
++                               probs[verdict.proposals] >= o.spec_min_p)
++                            ++verdict.proposals;
++                    };
++                    return worker.run_spec(xcache, src, g.n_expert, row_bytes, verify, commit, draft, feedback);
++                }
++#if defined(STRATA_HAVE_DFLASH2)
++                if (dflash) {
++                    const size_t dim_bytes = static_cast<size_t>(g.n_embd) * sizeof(float);
++                    const size_t head_tap_bytes = head_tap_count * dim_bytes;
++                    const size_t tail_tap_bytes = (taps.size() - head_tap_count) * dim_bytes;
++                    const size_t draft_pitch = head_tap_bytes + tail_tap_bytes;
++                    strata_tunnel::require((head ? head_tap_bytes : tail_tap_bytes) == 0 || local.tapping(),
++                                           "The target worker did not allocate its DFlash2 taps");
++                    const auto feedback = [&](void* dest, int keep) {
++                        if (tail_tap_bytes != 0)
++                            check_copy(cudaMemcpy(dest, local.tap_dev(), keep * tail_tap_bytes, cudaMemcpyDeviceToHost));
++                    };
++                    const auto draft = [&](const strata_tunnel::Window& window, int, uint32_t pos, const void* returned,
++                                           strata_tunnel::Verdict& verdict) {
++                        auto* landing = reinterpret_cast<uint8_t*>(df2.landing());
++                        if (head_tap_bytes != 0)
++                            check_copy(cudaMemcpy2D(landing, draft_pitch, local.tap_dev(), head_tap_bytes, head_tap_bytes,
++                                                    verdict.keep, cudaMemcpyDeviceToDevice));
++                        if (tail_tap_bytes != 0)
++                            check_copy(cudaMemcpy2D(landing + head_tap_bytes, draft_pitch, returned, tail_tap_bytes,
++                                                    tail_tap_bytes, verdict.keep, cudaMemcpyHostToDevice));
++                        check_copy(cudaStreamSynchronize(nullptr));
++                        df2.note_rows(window.tokens, verdict.keep, pos);
++                        if (window.remaining <= verdict.keep + 1) {
++                            if (!df2.context(df2.landing(), verdict.keep, pos, err)) throw std::runtime_error(err);
++                            return;
++                        }
++                        int32_t drafts[strata::core::Dflash2Drafter::kDrafts];
++                        float probs[strata::core::Dflash2Drafter::kDrafts];
++                        if (!df2.draft(df2.landing(), verdict.keep, pos, verdict.picks[verdict.keep - 1], drafts, probs, err))
++                            throw std::runtime_error(err);
++                        const auto cap = std::min<uint32_t>(width - 1, window.remaining - verdict.keep - 1);
++                        double confidence = 1.0;
++                        for (uint32_t i = 0; i < cap; ++i) {
++                            if (probs[i] <= 0.0f || (confidence *= probs[i]) < o.draft_conf) break;
++                            verdict.drafts[verdict.proposals++] = drafts[i];
++                        }
++                    };
++                    return worker.run_spec(xcache, src, g.n_expert, tail_tap_bytes, verify, commit, draft, feedback);
++                }
++#endif
++                return worker.run(xcache, src, g.n_expert, [&](int32_t input, uint32_t pos) {
++                    int32_t pick = -1;
++                    verify(&input, 1, pos, &pick);
++                    commit(1);
++                    return pick;
++                });
++            } catch (const std::exception& error) {
++                std::fprintf(stderr, "strata SHM worker: %s\n", error.what());
++                return 1;
++            }
++        }
++#endif
+         ver.set_remote_expert_opt(remote_opt.get());
+         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
+         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+ #if defined(STRATA_HAVE_DFLASH2)

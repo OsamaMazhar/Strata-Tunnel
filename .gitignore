@@ -1,0 +1,9 @@
+/artifacts/
+/upstream/
+/.vscode/
+/models/
+__pycache__/
+*.gguf
+*.pack
+*.exe
+*.dll

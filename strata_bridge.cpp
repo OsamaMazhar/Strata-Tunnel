@@ -1,0 +1,176 @@
+#include "tcp_channel.hpp"
+#include <array>
+#include <charconv>
+#include <cstdio>
+#include <vector>
+
+using namespace strata_tunnel;
+
+struct Transfer {
+    uint32_t count = 0, cut = 0;
+    uint64_t total = 0, feedback = 0;
+
+    void check_request(const Header& request) {
+        if (count == 0) cut = request.cut;
+        require(request.cut == cut && request.position == count &&
+                (request.kind == Kind::activation || request.kind == Kind::window ||
+                 (request.kind == Kind::finish && count != 0)), "Unexpected bridge request");
+    }
+
+    bool record(const Header& request, const Header& response, const void* reply) {
+        if (request.kind == Kind::finish) return false;
+        total += request.bytes;
+        if (request.kind == Kind::window) {
+            Verdict verdict{};
+            std::memcpy(&verdict, reply, sizeof(verdict));
+            require(verdict.keep > 0 && verdict.keep <= static_cast<uint32_t>(request.input), "Invalid verdict commit length");
+            count += verdict.keep;
+            feedback += response.bytes;
+        } else {
+            ++count;
+        }
+        return true;
+    }
+
+    int report() const {
+        std::printf("BRIDGED %u %llu\n", count, static_cast<unsigned long long>(total));
+        if (feedback) std::printf("BRIDGE_FEEDBACK %llu\n", static_cast<unsigned long long>(feedback));
+        return 0;
+    }
+};
+
+static size_t reply_room(const Header& request) {
+    return request.kind == Kind::window ? capacity : sizeof(int32_t);
+}
+
+static void ready() {
+    std::puts("BRIDGE_READY");
+    std::fflush(stdout);
+}
+
+static int local(const std::string& id) {
+    const auto base = prefix(id);
+    Channel head_tx(base + "-1_TX", true), head_rx(base + "-1_RX", true);
+    Channel tail_tx(base + "-2_TX", true), tail_rx(base + "-2_RX", true);
+    std::vector<uint8_t> payload(capacity);
+    Transfer transfer;
+    ready();
+    for (;;) {
+        const auto request = head_tx.receive(payload.data(), payload.size(), transfer.count == 0 ? startup_timeout : frame_timeout);
+        transfer.check_request(request);
+        tail_rx.send(request, payload.data());
+        const auto reply = tail_tx.receive(payload.data(), reply_room(request));
+        check_reply(request, reply);
+        head_rx.send(reply, payload.data());
+        if (!transfer.record(request, reply, payload.data())) return transfer.report();
+    }
+}
+
+static uint16_t port_number(const char* text, bool allow_zero) {
+    const auto end = text + std::strlen(text);
+    uint16_t value = 0;
+    const auto result = std::from_chars(text, end, value);
+    require(result.ec == std::errc{} && result.ptr == end && (allow_zero || value != 0), "Invalid TCP port");
+    return value;
+}
+
+static void check_session(const TcpSocket& peer, const std::string& id) {
+    std::array<char, 32> received{};
+    peer.receive_bytes(received.data(), received.size());
+    require(id.compare(0, id.size(), received.data(), received.size()) == 0, "TCP run ID mismatch");
+}
+
+static int tcp_listen(const std::string& id, const char* ip, uint16_t port) {
+    const auto base = prefix(id);
+    Channel tail_tx(base + "-2_TX", true), tail_rx(base + "-2_RX", true);
+    Winsock winsock;
+    TcpSocket listener;
+    const auto bound = listener.listen(ip, port);
+    std::printf("BRIDGE_LISTENING %u\n", bound);
+    std::fflush(stdout);
+    const auto peer = listener.accept();
+    peer.configure();
+    check_session(peer, id);
+    peer.send_bytes(id.data(), id.size());
+    ready();
+
+    Transfer transfer;
+    std::vector<uint8_t> payload(capacity);
+    peer.receive_timeout(startup_timeout);
+    for (;;) {
+        const auto request = peer.receive_frame(payload.data(), payload.size());
+        if (transfer.count == 0) peer.receive_timeout(frame_timeout);
+        transfer.check_request(request);
+        tail_rx.send(request, payload.data());
+        const auto reply = tail_tx.receive(payload.data(), reply_room(request));
+        check_reply(request, reply);
+        peer.send_frame(reply, payload.data());
+        if (!transfer.record(request, reply, payload.data())) return transfer.report();
+    }
+}
+
+static int tcp_connect(const std::string& id, const char* ip, uint16_t port) {
+    const auto base = prefix(id);
+    Channel head_tx(base + "-1_TX", true), head_rx(base + "-1_RX", true);
+    Winsock winsock;
+    TcpSocket peer;
+    peer.connect(ip, port);
+    peer.configure();
+    peer.send_bytes(id.data(), id.size());
+    check_session(peer, id);
+    ready();
+
+    Transfer transfer;
+    std::vector<uint8_t> payload(capacity);
+    for (;;) {
+        const auto request = head_tx.receive(payload.data(), payload.size(), transfer.count == 0 ? startup_timeout : frame_timeout);
+        transfer.check_request(request);
+        peer.send_frame(request, payload.data());
+        const auto reply = peer.receive_frame(payload.data(), reply_room(request));
+        check_reply(request, reply);
+        head_rx.send(reply, payload.data());
+        if (!transfer.record(request, reply, payload.data())) return transfer.report();
+    }
+}
+
+static int check() {
+    const auto name = std::string("Local\\StrataTunnel-check-") + std::to_string(GetCurrentProcessId());
+    Channel owner(name, true), peer(name, false);
+    bool duplicate = false, oversized = false, stale = false;
+    try { Channel other(name, true); } catch (const std::runtime_error&) { duplicate = true; }
+    std::vector<uint8_t> sent(51216, 0xA5), received(sent.size());
+    const auto request = frame(Kind::activation, 24, 3, 19, static_cast<uint32_t>(sent.size()));
+    try { owner.send(frame(Kind::activation, 24, 3, 19, capacity + 1), sent.data()); } catch (const std::runtime_error&) { oversized = true; }
+    try { check_reply(request, frame(Kind::token, 24, 2, 19, 4)); } catch (const std::runtime_error&) { stale = true; }
+    owner.send(request, sent.data());
+    const auto reply = peer.receive(received.data(), received.size(), 1000);
+    require(duplicate && oversized && stale && reply.position == 3 && reply.bytes == sent.size() && sent == received, "SHM protocol check failed");
+
+    sent.assign(6 * (51216 + 20480) + sizeof(Window), 0x5A);
+    received.resize(sent.size());
+    const auto window = frame(Kind::window, 24, 0, 6, static_cast<uint32_t>(sent.size()));
+    owner.send(window, sent.data());
+    const auto batch = peer.receive(received.data(), received.size(), 1000);
+    Transfer transfer;
+    transfer.check_request(batch);
+    const Verdict verdict{2, 0, {}, {}};
+    peer.send(frame(Kind::verdict, 24, 0, 6, sizeof(Verdict)), &verdict);
+    Verdict accepted{};
+    const auto response = owner.receive(&accepted, sizeof(accepted), 1000);
+    check_reply(window, response);
+    transfer.record(batch, response, &accepted);
+    transfer.check_request(frame(Kind::finish, 24, 2, -1, 0));
+    require(sent == received && transfer.count == 2 && transfer.total == sent.size(), "SHM speculative protocol check failed");
+    return 0;
+}
+
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "check") return check();
+    if (argc == 3 && std::string(argv[1]) == "local") return local(argv[2]);
+    if (argc == 4 || argc == 5) {
+        const char* ip = argc == 5 ? argv[4] : "127.0.0.1";
+        if (std::string(argv[1]) == "tcp-listen") return tcp_listen(argv[2], ip, port_number(argv[3], true));
+        if (std::string(argv[1]) == "tcp-connect") return tcp_connect(argv[2], ip, port_number(argv[3], false));
+    }
+    throw std::runtime_error("Usage: strata_bridge local RUN_ID | tcp-listen RUN_ID PORT [IPV4] | tcp-connect RUN_ID PORT [IPV4] | check");
+} catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }

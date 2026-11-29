@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Strata Tunnel Monitor</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font: 15px/1.5 "Segoe UI", system-ui, sans-serif;
+    --background: #101416;
+    --panel: #181e21;
+    --line: #303a3d;
+    --text: #edf3ef;
+    --muted: #aab9b6;
+    --signal: #9ee9c5;
+    --alert: #ffc184;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--background); color: var(--text); }
+  main { max-width: 1080px; padding: clamp(24px, 5vw, 64px); margin: auto; }
+  header { display: flex; justify-content: space-between; align-items: end; gap: 12px 24px; flex-wrap: wrap; margin-bottom: 26px; }
+  h1 { font-size: clamp(26px, 4vw, 39px); font-weight: 650; letter-spacing: -.04em; margin: 0; }
+  h2, h3, p { margin: 0; }
+  h2 { font-size: 21px; font-weight: 650; letter-spacing: -.025em; overflow-wrap: anywhere; }
+  h3 { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+  #last, .muted { color: var(--muted); }
+  #nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 325px), 1fr)); gap: 16px; }
+  article { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; min-width: 0; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .availability { color: var(--signal); font-size: 13px; white-space: nowrap; }
+  .offline, .failed { color: var(--alert); }
+  .gpu { color: var(--muted); margin: 2px 0 15px; overflow-wrap: anywhere; }
+  .meter { margin: 11px 0; }
+  .track { height: 5px; background: var(--line); margin-top: 5px; border-radius: 20px; overflow: hidden; }
+  .fill { height: 100%; border-radius: inherit; background: var(--signal); transition: width .2s ease; }
+  section { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
+  .detail { font-size: 13px; color: var(--muted); margin: 2px 0 9px; overflow-wrap: anywhere; }
+  .data { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 11px 0 0; }
+  dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  dt { margin: 0; color: var(--muted); }
+  #notice { margin-bottom: 16px; color: var(--alert); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Strata Tunnel Monitor</h1>
+    <div id="last">Connecting</div>
+  </header>
+  <p id="notice" hidden></p>
+  <div id="nodes"></div>
+</main>
+<script>
+  const view = document.querySelector('#nodes');
+  const last = document.querySelector('#last');
+  const notice = document.querySelector('#notice');
+  const number = (value, digits = 0) => Number.isFinite(value) ? value.toFixed(digits) : '—';
+  const memory = (used, total) => Number.isFinite(used) && Number.isFinite(total)
+    ? number(used, 1) + ' / ' + number(total, 1) + ' GiB' : '—';
+  const percent = (used, total) => total > 0 ? 100 * used / total : 0;
+  const phaseNames = {starting: 'Starting', ready: 'Ready', running: 'Running', decoding: 'Decoding',
+                      verified: 'Verified', failed: 'Failed'};
+  function el(tag, cls = '', value = '') {
+    const element = document.createElement(tag);
+    if (cls) element.className = cls;
+    element.textContent = value;
+    return element;
+  }
+  function meter(label, value, percentage) {
+    const block = el('div', 'meter');
+    const row = el('div', 'row');
+    row.append(el('span', '', label), el('span', 'muted', value));
+    const track = el('div', 'track');
+    const fill = el('div', 'fill');
+    fill.style.width = Math.max(0, Math.min(100, Number(percentage) || 0)) + '%';
+    track.append(fill);
+    block.append(row, track);
+    return block;
+  }
+  function field(list, label, value) {
+    list.append(el('dt', '', label), el('dd', '', value));
+  }
+  function stageCard(stage) {
+    const section = el('section');
+    const heading = el('div', 'row');
+    const bounds = stage.layer_range;
+    const layers = Array.isArray(bounds) ? ' · Layers ' + bounds[0] + '–' + (bounds[1] - 1) : '';
+    const phase = phaseNames[stage.phase] || 'Unknown';
+    heading.append(el('h3', '', (stage.role === 'head' ? 'Head' : 'Tail') + layers),
+                   el('span', stage.phase === 'failed' ? 'failed' : 'muted', phase));
+    section.append(heading, el('div', 'detail', (stage.model || '') + ' · ' + (stage.run_id || '').slice(0, 8)));
+    const metrics = el('dl', 'data');
+    if (stage.role === 'head') {
+      field(metrics, 'Output', number(stage.generated_tokens) + ' / ' + number(stage.requested_tokens) + ' tokens');
+      field(metrics, 'Decode', Number.isFinite(stage.decode_tokens_s) ? number(stage.decode_tokens_s, 2) + ' tok/s' : '—');
+      if (Number.isFinite(stage.ttft_ms)) field(metrics, 'First token', number(stage.ttft_ms / 1000, 2) + ' s');
+    }
+    if (Number.isFinite(stage.expert_gpu_slots)) field(metrics, 'Experts in VRAM / RAM',
+      number(stage.expert_gpu_slots) + ' / ' + number(stage.expert_ram_slots));
+    if (Number.isFinite(stage.expert_file_bytes)) field(metrics, 'Expert file reads',
+      stage.expert_file_bytes === 0 ? '0 B' : number(stage.expert_file_bytes / 2 ** 20, 1) + ' MiB');
+    if (stage.draft && stage.draft !== 'off' && stage.role === 'head') {
+      field(metrics, 'Drafter', stage.draft === 'dflash2' ? 'DFlash2' : 'MTP');
+      if (Number.isFinite(stage.drafts_proposed)) field(metrics, 'Drafts accepted',
+        number(stage.drafts_accepted) + ' / ' + number(stage.drafts_proposed));
+    }
+    section.append(metrics);
+    return section;
+  }
+  function nodeCard(node) {
+    const card = el('article');
+    const title = el('div', 'row');
+    title.append(el('h2', '', node.name || 'Node'),
+                 el('span', 'availability ' + (node.online ? '' : 'offline'), node.online ? 'Online' : 'Unavailable'));
+    card.append(title);
+    if (!node.online) return card;
+    const gpu = node.gpu;
+    if (gpu) {
+      card.append(el('p', 'gpu', gpu.name), meter('GPU', number(gpu.load_pct) + '%'
+        + (Number.isFinite(gpu.temperature_c) ? ' · ' + gpu.temperature_c + ' °C' : ''), gpu.load_pct),
+        meter('VRAM', memory(gpu.used_mib / 1024, gpu.total_mib / 1024), percent(gpu.used_mib, gpu.total_mib)));
+    } else {
+      card.append(el('p', 'gpu', 'GPU metrics unavailable'));
+    }
+    if (node.ram) {
+      const {used_bytes: used, total_bytes: total} = node.ram;
+      card.append(meter('System RAM', memory(used / 2 ** 30, total / 2 ** 30), percent(used, total)));
+    }
+    const stages = Array.isArray(node.stages) ? node.stages : [];
+    if (stages.length) card.append(...stages.map(stageCard));
+    else card.append(el('section', 'muted', 'No stage has reported on this node.'));
+    return card;
+  }
+  async function refresh() {
+    try {
+      const response = await fetch('/api/cluster', {cache: 'no-store'});
+      if (!response.ok) throw new Error(response.status);
+      const {nodes} = await response.json();
+      view.replaceChildren(...nodes.map(nodeCard));
+      last.textContent = 'Updated ' + new Date().toLocaleTimeString();
+      notice.hidden = true;
+    } catch {
+      notice.textContent = 'Dashboard connection unavailable. Retrying…';
+      notice.hidden = false;
+    } finally {
+      setTimeout(refresh, 2000);
+    }
+  }
+  refresh();
+</script>
+</body>
+</html>

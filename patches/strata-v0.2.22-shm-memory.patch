@@ -1,0 +1,64 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -5980,6 +5980,24 @@
+         std::fclose(f);
+     };
++    int64_t primary_lo = 0, worker_hi = -1;
++#ifdef STRATA_TUNNEL_WORKER
++    if (const char* role = std::getenv("STRATA_TUNNEL_ROLE")) {
++        try {
++            const char* scope = std::getenv("STRATA_TUNNEL_MEMORY_SCOPE");
++            const bool carve = scope && std::strcmp(scope, "stage") == 0;
++            strata_tunnel::require(!scope || carve || std::strcmp(scope, "full") == 0, "Invalid SHM memory scope");
++            if (carve) {
++                strata_tunnel::require(native_pack && o.serve && !multi_gpu && o.batch == 0 && !o.native_dense_gguf.empty() && !o.kv_grow,
++                                       "Stage allocations need single-request native CUDA workers with fixed context");
++                const auto span = strata_tunnel::owned_layers(role, static_cast<int>(g.n_layers));
++                primary_lo = span.begin; worker_hi = span.end;
++                add_foreign(primary_lo, worker_hi, skip, false);
++                strata::core::NativeDense::set_layer_range(span.begin, span.end);
++            }
++        } catch (const std::exception& error) { std::fprintf(stderr, "strata SHM memory: %s\n", error.what()); return 1; }
++    }
++#endif
+     if (stage_trim) {
+         add_foreign(0, split_at[0], skip, o.mmap_experts);
+         strata::core::NativeDense::set_layer_range(0, (int) split_at[0]);
+@@ -7717,3 +7735,3 @@
+         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
+-        const int64_t hi0 = multi_gpu ? split_at[0] : -1;
++        const int64_t hi0 = multi_gpu ? split_at[0] : worker_hi;
+         // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
+@@ -7737,9 +7755,16 @@
+-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
++        const uint64_t main_session_bytes = strata::core::session_bytes(g, o.max_context, K, primary_lo, hi0);
++        if (cudaMalloc(&sbuf, main_session_bytes) != cudaSuccess) {
+             std::fprintf(stderr, "strata generate: session state allocation failed\n");
+             return 1;
+         }
+-        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
++        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, primary_lo, hi0) == 0) {
+             std::fprintf(stderr, "strata generate: session_init failed\n");
+             return 1;
+         }
++#ifdef STRATA_TUNNEL_WORKER
++        if (tunnel_role) std::printf("SHM_MEMORY %lld %lld %llu %llu %llu %lld %lld\n", (long long)ss.layer_lo, (long long)ss.layer_hi,
++            (unsigned long long)pool_bytes, (unsigned long long)native_dense.allocated_bytes(), (unsigned long long)main_session_bytes,
++            (long long)ss.qsa_alloc, (long long)ss.gdn_alloc);
++#endif
+         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
+@@ -13128,4 +13128,13 @@
+         mem_mark("before the prompt path init");
+         for (;;) {
++#ifdef STRATA_TUNNEL_WORKER
++            if (tunnel_role) {
++                if (multi_gpu || any_loan || o.batch > 0 || peer.valid()) {
++                    std::fprintf(stderr, "SHM row workers do not support batched prompt paths or helpers\n");
++                    return 1;
++                }
++                break;
++            }
++#endif
+             const int r = init_prompt_paths();
+             if (r == 0) break;

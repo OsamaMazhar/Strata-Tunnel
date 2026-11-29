@@ -1,0 +1,119 @@
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index d80911e..a4c132b 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -1,4 +1,7 @@
+ // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
++#if defined(_WIN32) && defined(STRATA_TUNNEL_EXPERT_LAN)
++#include "strata_lan_experts.hpp"
++#endif
+ #include "strata/core/expert_source.hpp"
+ #include "strata/core/expert_nibble.hpp"
+ #include "strata/core/tail_skip_default.hpp"
+@@ -4002,9 +4005,22 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
+ 
+ bool FileExpertSource::pin_cache_complement(
+     const ExpertCache& cache, std::string& err, bool pin,
+-    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
++    const std::vector<std::pair<int32_t, int32_t>>& other_gpu_pairs, int64_t lend_from_slot,
+     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+     err.clear();
++    const auto* placement = &other_gpu_pairs;
++#if defined(_WIN32) && defined(STRATA_TUNNEL_EXPERT_LAN)
++    const auto& lan = lan_e2e::client();
++    if (lan.enabled()) {
++        if (!lan.valid() || n_layers_ != lan_e2e::layers || n_expert_ != lan_e2e::experts ||
++            !pin || !other_gpu_pairs.empty() || lend_from_slot >= 0) {
++            err = "LAN expert test needs a valid manifest, pinned RAM, no other helpers and no cache borrowing";
++            return false;
++        }
++        placement = &lan.pairs();
++    }
++#endif
++    const auto& additional_gpu_pairs = *placement;
+     const auto pin_t0 = std::chrono::steady_clock::now();
+     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
+     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
+@@ -4226,6 +4242,27 @@ bool FileExpertSource::pin_cache_complement(
+         lend_from_slot = -1;
+     }
+ 
++#if defined(_WIN32) && defined(STRATA_TUNNEL_EXPERT_LAN)
++    if (lan.enabled()) {
++        size_t resident = 0;
++        for (int64_t layer = 0; layer < n_layers_; ++layer) {
++            for (int64_t expert = 0; expert < n_expert_; ++expert) {
++                const size_t index = size_t(layer) * size_t(n_expert_) + size_t(expert);
++                const bool in_ram = offsets[index] != kNoComplement;
++                const bool in_vram = cache.slot_of(layer, expert) != kNotResident;
++                const bool on_lan = lan.holds(int(layer), int(expert));
++                if (int(in_ram) + int(in_vram) + int(on_lan) != 1) {
++                    err = "LAN expert placement has an uncovered or duplicated expert";
++                    return false;
++                }
++                resident += in_ram;
++            }
++        }
++        std::fprintf(stderr, "LAN_EXPERT_COVERAGE %zu %zu %zu\n",
++                     primary_gpu_pairs.size(), resident, lan.pairs().size());
++    }
++#endif
++
+     const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty();
+     uint64_t budget = std::numeric_limits<uint64_t>::max();
+     if (bytes > 0 || lend) {
+@@ -5783,6 +5820,40 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
+         }
+     }
++#if defined(_WIN32) && defined(STRATA_TUNNEL_EXPERT_LAN)
++    auto& lan = lan_e2e::client();
++    std::vector<float> lan_rows;
++    if (lan.enabled()) {
++        if (!lan.valid() || H != lan_e2e::width || d.lookahead != nullptr || d.remote_count != 0 || d.peer != nullptr) {
++            d.failed = true; d.fail_layer = d.layers; d.fail = "LAN experts need the Qwen row width and no overlapping expert helper";
++            return;
++        }
++        for (int64_t i = 0; i < n; ++i) {
++            if (kind[i] != -1) continue;
++            if (lan.holds(int(d.layers), ids[i])) kind[i] = 3;
++            else if (d.src->transient(d.layers, ids[i])) {
++                std::fprintf(stderr, "LAN uncovered expert: layer %lld expert %d\n", (long long) d.layers, ids[i]);
++                d.failed = true; d.fail_layer = d.layers; d.fail_expert = ids[i]; d.fail = "LAN expert test refuses SSD fallback";
++                return;
++            }
++        }
++        if (std::find(kind, kind + n, 3) != kind + n) {
++            lan_rows.resize(size_t(n) * H);
++            for (int64_t t = 0; t < n_tok; ++t) {
++                int owned[kMaxWindowEntries], count = 0;
++                for (int64_t j = t * k; j < (t + 1) * k; ++j)
++                    if (kind[j] == 3) owned[count++] = int(j);
++                for (int i = 0; i < count; i += 4) {
++                    if (!lan.compute(int(d.layers), x_f + size_t(t) * H, ids, owned + i,
++                                     std::min(4, count - i), lan_rows.data())) {
++                        d.failed = true; d.fail_layer = d.layers; d.fail = "LAN expert request failed";
++                        return;
++                    }
++                }
++            }
++        }
++    }
++#endif
+     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
+     // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
+@@ -5883,6 +5954,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                 ++d.tail_skipped;
+                 continue;
+             }
++#if defined(_WIN32) && defined(STRATA_TUNNEL_EXPERT_LAN)
++            if (kind[i] == 3) {
++                std::memcpy(row, lan_rows.data() + size_t(i) * H, size_t(H) * sizeof(float));
++                ++d.offload_entries;
++                continue;
++            }
++#endif
+             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
+                 if (kind[i] == 0) ++d.cache_hits;
+                 else ++d.offload_entries;                       // #588: PCIe or another GPU
