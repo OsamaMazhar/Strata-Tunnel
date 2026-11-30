@@ -55,6 +55,8 @@ python prepare-tunnel-assets.py --role tail --model-root "C:\Models\Qwen-Q4-v31"
 
 编辑 `.local\connection.json` 填写从机 IP、SSH 账号、私钥路径和 `known_hosts` 路径。编辑 `.local\tunnel.json` 填好两端模型根目录、Q8_0 Engram 和 CUDA DLL 路径。JSON 里的 Windows 路径可以用 `/`。`head.profile` 使用固定 checkout 的 `upstream/terminal/data/expert-profile.bin`。SSH 账号需要能在从机的 `C:/Strata-Tunnel` 下写入 worker 文件和日志。`bridge_port` 是从机层间通信端口，默认 `55009`，防火墙只需允许主机地址访问。独占直连网线时，可选填 `bridge_ip` 指向从机的直连网口；SSH 仍使用 `connection.json` 里的地址。
 
+两端的 `runtime_dir` 分别指向本机存放 `cublas64_13.dll` 和 `cublasLt64_13.dll` 的目录。CUDA Toolkit 13.0.1 的目录通常是 `bin\x64`。
+
 启用 DFlash2 时，在主机配置 `draft_model` 和 `draft_vocab`，分别指向匹配 Flash-Next 的 DFlash2 Q4_0 selector pack 和 `draft_vocab.bin`。只跑文本可以省略 `vision`。需要图文请求时，按 [视觉 API](#dual-host-vision-api) 配置 `vision.exe`、`vision.mmproj` 和 `vision.model`，图像编码在主机的 CPU 上执行。
 
 ### CMD 启动和参数
