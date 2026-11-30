@@ -41,6 +41,19 @@ class MemoryStatus(ctypes.Structure):
 
 def host_memory():
     if os.name != 'nt':
+        try:
+            info = {}
+            for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
+                key, _, rest = line.partition(':')
+                parts = rest.strip().split()
+                if parts and parts[0].isdigit():
+                    info[key] = int(parts[0]) * 1024
+            total = info.get('MemTotal')
+            avail = info.get('MemAvailable', info.get('MemFree'))
+            if total and avail is not None:
+                return {'total_bytes': total, 'used_bytes': total - avail}
+        except OSError:
+            pass
         return None
     memory = MemoryStatus()
     memory.length = ctypes.sizeof(memory)
@@ -238,7 +251,7 @@ def main():
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--allow-client', action='append', type=client_network, default=[])
     parser.add_argument('--peer', action='append', type=peer_address, default=[], metavar='NAME=http://IP:PORT')
-    parser.add_argument('--ssh-peer-name', default='RTX 3060')
+    parser.add_argument('--ssh-peer-name', default='Tail')
     parser.add_argument('--ssh-connection', type=Path, help='registered worker connection for live telemetry')
     parser.add_argument('--stop-with-stdin', action='store_true', help='stop when the parent closes standard input')
     parser.add_argument('--viewer-only', action='store_true', help='show only the configured peer nodes')

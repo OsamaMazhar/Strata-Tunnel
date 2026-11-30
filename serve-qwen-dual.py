@@ -1,35 +1,46 @@
-"""Serve the fixed two-host Qwen profile through Strata's OpenAI-compatible API."""
+"""Serve any configured two-host Strata Tunnel split through Strata's OpenAI-compatible API."""
 
 import argparse
 import hashlib
-import msvcrt
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import os
 from pathlib import Path
 import queue
 import runpy
 import struct
+import sys
 import tempfile
 import threading
 import time
 
+PROJECT = Path(__file__).resolve().parent
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+import tunnel_config as tc
 from resident_cluster import Cluster, MAX_PREFILL_BATCH, resident_placement
 
 
-PROJECT = Path(__file__).resolve().parent
 DUAL = runpy.run_path(str(PROJECT / 'run-qwen-dual.py'))
 OUTPUT = DUAL['OUTPUT']
 CONTEXT = DUAL['CONTEXT']
-MODEL_ID = 'qwen3.8-flash-next-q4-k-xl-v31-q8-0-dual-vision'
-PROJECTOR_BYTES = 907_542_944
-PROJECTOR_SHA256 = '2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355'
-IMAGE_PAD = 248056
-EMBEDDING_WIDTH = 2560
+MODEL_ID = tc.LEGACY_MODEL_ID
+PROJECTOR_BYTES = tc.LEGACY_PROJECTOR_BYTES
+PROJECTOR_SHA256 = tc.LEGACY_PROJECTOR_SHA256
+IMAGE_PAD = tc.DEFAULT_IMAGE_PAD
+EMBEDDING_WIDTH = tc.DEFAULT_N_EMBD
 DEFAULT_OUTPUT = 8192
 MAX_OUTPUT = 16_384
 
 
-def build_grid(ids, embeddings, destination):
-    positions = [index for index, token in enumerate(ids) if token == IMAGE_PAD]
+def build_grid(ids, embeddings, destination, *, image_pad=IMAGE_PAD, embedding_width=EMBEDDING_WIDTH):
+    positions = [index for index, token in enumerate(ids) if token == image_pad]
     grids = []
     rows_total = 0
     with Path(embeddings).open('rb') as source:
@@ -38,7 +49,7 @@ def build_grid(ids, embeddings, destination):
                 raise ValueError('Invalid vision embeddings header or image count')
             magic, rows, nx, ny, width = struct.unpack('<4s4I', header)
             end = rows_total + rows
-            if (magic != b'SVE1' or width != EMBEDDING_WIDTH or not 1 <= rows <= 16_384
+            if (magic != b'SVE1' or width != embedding_width or not 1 <= rows <= 16_384
                     or nx * ny != rows or end > len(positions)):
                 raise ValueError('Image embeddings do not match the prompt or model')
             start = positions[rows_total]
@@ -59,16 +70,34 @@ def build_grid(ids, embeddings, destination):
     destination.write_bytes(struct.pack('<4sII', b'VPL2', len(ids), len(grids)) + b''.join(grids))
 
 
+def _acquire_instance_lock(lock_file):
+    if msvcrt is not None:
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+    elif fcntl is not None:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 class DualEngine:
-    max_context = CONTEXT
     last = None
     batch = 0
     reused = 0
 
     def __init__(self, cluster, eos, hold_key, vision_enabled):
         self.cluster, self.eos, self.hold_key = cluster, eos, hold_key
-        self.info = {'version': 'strata-tunnel-resident', 'images': int(vision_enabled), 'hold': 'hold',
-                     'head_pid': cluster.head.pid, 'tail_pid': cluster.tail_pid, 'requests_served': 0}
+        self.max_context = int(cluster.config['context'])
+        vision_meta = cluster.model['vision']
+        self.image_pad = int(vision_meta['image_pad_token'])
+        self.embedding_width = int(vision_meta['embedding_width'])
+        self.info = {
+            'version': 'strata-tunnel-resident',
+            'images': int(vision_enabled),
+            'hold': 'hold',
+            'cut': cluster.cut,
+            'layers': cluster.layers,
+            'head_pid': cluster.head.pid,
+            'tail_pid': cluster.tail_pid,
+            'requests_served': 0,
+        }
 
     def alive(self):
         return self.cluster.alive()
@@ -95,7 +124,7 @@ class DualEngine:
         grid = Path(temp.name) / 'grid.bin' if temp else None
         try:
             if grid:
-                build_grid(ids, embeddings, grid)
+                build_grid(ids, embeddings, grid, image_pad=self.image_pad, embedding_width=self.embedding_width)
         except BaseException:
             temp.cleanup()
             raise
@@ -136,6 +165,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--port', type=int, default=8080, help='loopback upstream port for the existing LAN bridge')
+    parser.add_argument('--cut', type=int, help='first layer assigned to the tail host, overriding the config')
+    parser.add_argument('--context', type=int, help='maximum context length in tokens, overriding the config')
+    parser.add_argument('--kv-format', help='KV cache format (e.g. k8v4, q8_0, f16), overriding the config')
+    parser.add_argument('--kv-resident', type=int, help='GPU KV window cells (0 for full VRAM KV), overriding the config')
+    parser.add_argument('--vram-reserve-mib', type=int, help='VRAM reserve in MiB, overriding the config')
+    parser.add_argument('--model-id', help='OpenAI-compatible model ID exposed on /v1/models')
     parser.add_argument('--prefill-batch', type=int, help='text and image prefill rows per batch (0 for serial), overriding the config')
     parser.add_argument('--drafting', choices=('off', 'dflash2'), help='override the resident text draft mode')
     parser.add_argument('--draft-conf', type=float, help='minimum cumulative DFlash2 confidence (default 0.7)')
@@ -145,74 +180,111 @@ def main():
         parser.add_argument(f'--{role}-experts', type=int, help=f'fixed number of {role} GPU experts')
         parser.add_argument(f'--{role}-ram-gib', type=int, help=f'RAM budget in GiB for the {role} experts')
     args = parser.parse_args()
-    config = DUAL['read_json'](args.config)
-    prefill_batch = config.get('prefill_batch', 0) if args.prefill_batch is None else args.prefill_batch
-    if type(prefill_batch) is not int or not (prefill_batch == 0 or 2 <= prefill_batch <= MAX_PREFILL_BATCH):
-        parser.error(f'--prefill-batch must be 0 (serial) or between 2 and {MAX_PREFILL_BATCH}')
-    config['prefill_batch'] = prefill_batch
-    for key in ('drafting', 'draft_conf', 'head_experts', 'tail_experts', 'head_ram_gib', 'tail_ram_gib'):
+
+    config_path = args.config.resolve()
+    raw_config = tc.read_json(config_path)
+    overrides = {}
+    for key in ('cut', 'context', 'kv_format', 'kv_resident', 'vram_reserve_mib', 'model_id',
+                'prefill_batch', 'drafting', 'draft_conf',
+                'head_experts', 'tail_experts', 'head_ram_gib', 'tail_ram_gib'):
         value = getattr(args, key)
         if value is not None:
-            config[key] = value
-    drafting = config.get('drafting', 'off')
-    vision_settings = config.get('vision') if args.vision is not False else None
+            overrides[key] = value
+    if args.vision is False:
+        raw_config.pop('vision', None)
+    vision_settings = raw_config.get('vision') if args.vision is not False else None
     if args.vision is True and vision_settings is None:
         parser.error('--vision requires a vision section in the config')
+
     try:
-        placement = resident_placement(config)
+        config = tc.resolve_tunnel_config(raw_config, base_dir=config_path.parent, overrides=overrides)
     except ValueError as error:
         parser.error(str(error))
+
+    model_info = config['_resolved_model']
+    placement = config['_resolved_placement']
+    cut = int(config['cut'])
+    layers = int(model_info['layers'])
+    model_id = model_info['id']
+    prefill_batch = int(config['prefill_batch'])
+    drafting = config['drafting']
+
     head = config['head']
-    DUAL['verify_table'](head['ple_table'])
+    DUAL['verify_table'](head.get('ple_table'), ple_cfg=model_info['ple'])
     tokenizer, vocab, template = DUAL['load_tokenizer'](head['model_root'])
     from serve.server import HOLD_KEY, Service, Vision, serve
 
     vision = None
     if (settings := vision_settings) is not None:
         mmproj = Path(settings['mmproj'])
-        with mmproj.open('rb') as stream:
-            if mmproj.stat().st_size != PROJECTOR_BYTES or hashlib.file_digest(stream, 'sha256').hexdigest() != PROJECTOR_SHA256:
-                raise RuntimeError('The vision projector does not match Qwen v31')
+        vision_meta = model_info['vision']
+        exp_bytes = vision_meta.get('projector_bytes')
+        exp_sha = vision_meta.get('projector_sha256')
+        if not mmproj.is_file():
+            raise RuntimeError(f'Missing vision projector file: {mmproj}')
+        if exp_bytes or exp_sha:
+            with mmproj.open('rb') as stream:
+                if (exp_bytes and mmproj.stat().st_size != exp_bytes) or (
+                    exp_sha and hashlib.file_digest(stream, 'sha256').hexdigest() != exp_sha
+                ):
+                    raise RuntimeError('The vision projector does not match the configured model checksum')
         if not Path(settings['exe']).is_file() or not Path(settings['model']).is_file():
-            raise RuntimeError('The 5070 is missing the image encoder or tokenizer GGUF')
+            raise RuntimeError(f'The head host ({head.get("name", "head")}) is missing the image encoder or tokenizer GGUF')
         env = os.environ.copy()
-        env['PATH'] = head['runtime_dir'] + os.pathsep + env['PATH']
+        if os.name == 'nt':
+            env['PATH'] = head['runtime_dir'] + os.pathsep + env.get('PATH', '')
+        else:
+            existing = env.get('LD_LIBRARY_PATH', '')
+            env['LD_LIBRARY_PATH'] = head['runtime_dir'] + (os.pathsep + existing if existing else '')
         vision = Vision(settings | {'gpu': False, 'elastic': True}, env=env, lazy=True)
-    cluster = Cluster(config)
+
+    cluster = Cluster(config, base_dir=config_path.parent)
     state_path = args.config.with_name('tunnel-service.json')
     marker = args.config.with_name(f'tunnel-stop-{cluster.folder.name}')
     httpd = service = None
 
     def state(phase, **data):
         temporary = state_path.with_name(f'{state_path.name}.{os.getpid()}.tmp')
-        DUAL['write_json'](temporary, {'state': phase, 'pid': os.getpid(), 'run_id': cluster.folder.name,
-                                      'log_dir': str(cluster.folder), 'prefill_batch': prefill_batch,
-                                      'drafting': drafting, 'vision': vision is not None, **data})
+        tc.write_json(temporary, {
+            'state': phase, 'pid': os.getpid(), 'run_id': cluster.folder.name,
+            'log_dir': str(cluster.folder), 'model_id': model_id, 'cut': cut, 'layers': layers,
+            'context': config['context'], 'prefill_batch': prefill_batch,
+            'drafting': drafting, 'vision': vision is not None,
+            'head_experts': placement['head'][1], 'tail_experts': placement['tail'][1],
+            'head_ram_gib': placement['head'][2], 'tail_ram_gib': placement['tail'][2],
+            **data,
+        })
         temporary.replace(state_path)
 
+    OUTPUT.mkdir(parents=True, exist_ok=True)
     with (OUTPUT / '.dual-q8.lock').open('a+b') as lock:
         failure = None
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            _acquire_instance_lock(lock)
         except OSError as error:
             if vision:
                 vision.shutdown()
-            raise RuntimeError('The fixed dual-machine profile is already in use') from error
+            raise RuntimeError('A resident Strata Tunnel instance is already running') from error
         try:
             state('loading')
+            print(f'Model: {model_id} ({model_info["format"]}, {layers} layers, cut {cut}/{layers - cut})', flush=True)
+            print(f'Context: {config["context"]} (KV {config["kv_format"]}, GPU window {config["kv_resident"]})', flush=True)
             print(f'Prefill batch: {prefill_batch or "serial"}', flush=True)
             print(f'Vision: {"on" if vision else "off"}', flush=True)
             print(f'Text drafting: {drafting}', flush=True)
-            for role, (_, fixed, gib) in placement.items():
-                print(f'{role}: {fixed} GPU experts, {gib} GiB expert RAM budget', flush=True)
+            for role, (slots, fixed, gib) in placement.items():
+                print(f'{role}: {fixed} GPU experts (cache cap {slots}), {gib} GiB expert RAM budget', flush=True)
             cluster.start()
-            engine = DualEngine(cluster, {vocab['<|im_end|>'], vocab['<|endoftext|>']}, HOLD_KEY, vision is not None)
-            service = Service(engine, tokenizer, template, MODEL_ID, vision, sampling_defaults={'temperature': 0})
+            eos_ids = {vocab[tok] for tok in ('<|im_end|>', '<|endoftext|>') if tok in vocab}
+            if not eos_ids:
+                raise RuntimeError('Tokenizer vocabulary is missing standard EOS tokens (<|im_end|>, <|endoftext|>)')
+            engine = DualEngine(cluster, eos_ids, HOLD_KEY, vision is not None)
+            service = Service(engine, tokenizer, template, model_id, vision, sampling_defaults={'temperature': 0})
             service.shared = {'max_tokens': DEFAULT_OUTPUT, 'temperature': 0}
             service.offline = True
             service.max_queue = 1
             service.gpu_index = 0
-            service.terminal_topology_mode = 'two hosts, fixed 31/17 split'
+            service.terminal_topology_mode = f'two hosts, {cut}/{layers - cut} split'
             httpd = serve(service, host='127.0.0.1', port=args.port)
             state('ready', head_pid=cluster.head.pid, tail_pid=cluster.tail_pid)
             print(f'Dual API ready at http://127.0.0.1:{httpd.server_address[1]}/v1', flush=True)

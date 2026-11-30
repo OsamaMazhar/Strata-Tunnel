@@ -9,10 +9,15 @@ set "PATCHED_SOURCES=engine/src/program/generate.cpp engine/src/core/expert_sour
 if /i "%~1"=="check-patches" goto :check_patches
 set "CUDA_ARCH=120-real"
 set "ENGINE_BUILD=artifacts\shm-engine"
-if /i "%~1"=="sm86" (
-	set "CUDA_ARCH=86-real"
-	set "ENGINE_BUILD=artifacts\shm-engine-sm86"
-)
+set "SKIP_BRIDGE_BUILD="
+set "ARG1=%~1"
+if /i not "%ARG1:~0,2%"=="sm" goto :arch_ready
+set "SM_NUM=%ARG1:~2%"
+if not defined SM_NUM (echo Invalid CUDA architecture: %ARG1%. Example: sm86, sm89, sm120 & exit /b 2)
+set "CUDA_ARCH=%SM_NUM%-real"
+set "ENGINE_BUILD=artifacts\shm-engine-sm%SM_NUM%"
+set "SKIP_BRIDGE_BUILD=1"
+:arch_ready
 set "VSCMD_START_DIR=%CD%"
 for /f "usebackq tokens=*" %%V in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%V"
 if not defined VSROOT (echo Visual Studio C++ Build Tools not found & exit /b 2)
@@ -21,9 +26,13 @@ if errorlevel 1 exit /b 1
 if not defined CUDA_PATH if exist "D:\WorkSpace\LocalLlama\runtime\cuda-13.0.1\bin\nvcc.exe" set "CUDA_PATH=D:\WorkSpace\LocalLlama\runtime\cuda-13.0.1"
 if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
 where nvcc.exe >nul 2>nul
-if errorlevel 1 (echo CUDA compiler not found. Set CUDA_PATH to a CUDA Toolkit with %CUDA_ARCH% support. & exit /b 2)
+if errorlevel 1 (echo CUDA compiler not found. Set CUDA_PATH to a CUDA 13+ Toolkit with %CUDA_ARCH% support. & exit /b 2)
+for /f "tokens=2 delims=V" %%C in ('nvcc.exe --version ^| findstr /C:"release "') do set "NVCC_VER=%%C"
+for /f "tokens=1 delims=." %%M in ("%NVCC_VER%") do set "CUDA_MAJOR=%%M"
+if not defined CUDA_MAJOR (echo Unable to parse CUDA version from nvcc.exe --version & exit /b 2)
+if %CUDA_MAJOR% LSS 13 (echo Strata Tunnel requires CUDA 13 or newer ^(found CUDA %NVCC_VER%^). & exit /b 2)
 set "PATH=%ProgramFiles%\CMake\bin;%VSROOT%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%"
-if /i not "%~1"=="configure" if /i not "%~1"=="sm86" (
+if /i not "%~1"=="configure" if not defined SKIP_BRIDGE_BUILD (
 	cmake -S . -B artifacts\shm-tools -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
 	cmake --build artifacts\shm-tools --target strata_bridge strata_bridge_probe || exit /b 1
 	ctest --test-dir artifacts\shm-tools --output-on-failure || exit /b 1

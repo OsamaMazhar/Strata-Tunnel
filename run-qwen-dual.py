@@ -1,4 +1,4 @@
-"""Launch a Qwen Q4_K_XL request on the 5070 and its registered 3060 worker."""
+"""Launch a dual-host Strata Tunnel request across two CUDA hosts."""
 
 import argparse
 import base64
@@ -6,7 +6,10 @@ import csv
 import hashlib
 import ipaddress
 import json
-import msvcrt
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import os
 from pathlib import Path
 import re
@@ -17,20 +20,25 @@ import sys
 import time
 import uuid
 
-
 PROJECT = Path(__file__).resolve().parent
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+import tunnel_config as tc
+
+
 STAGE = PROJECT / 'run-qwen-tcp-stage.py'
 OUTPUT = PROJECT / 'artifacts/qwen-tcp-relay'
-REVISION = 'f5d175de2cf7f720d45d6064019a81fcf056e986'
-RANKING_SHA256 = '8f59b4aa8873209dff11c11e37bcda9529a1335b724a1afeea37bf6388975baf'
-PLE_BYTES = 54_400_261_312
-PLE_SHA256 = 'e3d76a2747c1fe53e3420d1bb7fd9593aafd03035fee4926317db80ad5c5296a'
-CONTEXT = 131_072
+REVISION = tc.LEGACY_REVISION
+RANKING_SHA256 = tc.LEGACY_RANKING_SHA256
+PLE_BYTES = tc.LEGACY_PLE_BYTES
+PLE_SHA256 = tc.LEGACY_PLE_SHA256
+CONTEXT = tc.DEFAULT_CONTEXT
 TIMEOUT = 3600
-CUT = 31
-PLACEMENT = {'head': (1500, 1880, 44), 'tail': (1700, 2150, 22)}
+CUT = tc.LEGACY_CUT
+PLACEMENT = dict(tc.LEGACY_PLACEMENT)
 # Reserve head VRAM for large prompt blocks. The tail needs a larger VRAM share to fit its experts in available RAM.
-WIDE_PREFILL_PLACEMENT = {'head': (1500, 1280, 44), 'tail': (1700, 2112, 22)}
+WIDE_PREFILL_PLACEMENT = dict(tc.LEGACY_WIDE_PREFILL_PLACEMENT)
+_UNSET = object()
 
 
 def read_json(path):
@@ -75,14 +83,35 @@ def remote(connection, code):
     return checked([str(folder / 'ssh.exe'), '-n', '-T', *flags, target, *remote_command(code)], 12)
 
 
-def verify_table(path):
+def verify_table(path, *, ple_cfg=None):
+    if not path:
+        return
+    if ple_cfg is not None and not ple_cfg.get('enabled', True):
+        return
     table = Path(path)
-    receipt = read_json(str(table) + '.verified.json')
+    if not table.is_file():
+        raise RuntimeError(f'PLE table not found: {table}')
+    verify_mode = 'pinned' if ple_cfg is None else ple_cfg.get('verify', 'receipt_or_size')
+    if verify_mode == 'none':
+        return
     stat = table.stat()
-    if stat.st_size != PLE_BYTES or receipt != {
-        'bytes': PLE_BYTES, 'sha256': PLE_SHA256, 'mtime_ns': stat.st_mtime_ns,
-    }:
-        raise RuntimeError(f'Q8_0 table needs download and SHA256 verification: {table}')
+    receipt_path = Path(str(table) + '.verified.json')
+    if verify_mode == 'pinned':
+        exp_bytes = PLE_BYTES if ple_cfg is None else ple_cfg.get('bytes')
+        exp_sha = PLE_SHA256 if ple_cfg is None else ple_cfg.get('sha256')
+        if not receipt_path.is_file():
+            raise RuntimeError(f'PLE table needs verification receipt: {receipt_path}')
+        receipt = read_json(receipt_path)
+        if (exp_bytes and stat.st_size != exp_bytes) or (exp_bytes and receipt.get('bytes') != exp_bytes) \
+                or (exp_sha and receipt.get('sha256') != exp_sha) \
+                or receipt.get('mtime_ns') != stat.st_mtime_ns:
+            raise RuntimeError(f'PLE table needs download and SHA256 verification: {table}')
+    elif receipt_path.is_file():
+        receipt = read_json(receipt_path)
+        if receipt.get('bytes') != stat.st_size or (
+            'mtime_ns' in receipt and receipt['mtime_ns'] != stat.st_mtime_ns
+        ):
+            raise RuntimeError(f'PLE table changed after verification receipt was written: {table}')
 
 
 def load_tokenizer(model):
@@ -99,32 +128,49 @@ def load_tokenizer(model):
 
 
 def make_workload(config, ids, max_tokens, eos_ids, thinking=0, close_token=None):
-    model = Path(config['head']['model_root'])
-    receipt = read_json(model / 'pack-receipt.json')
-    if receipt['revision'] != REVISION:
-        raise RuntimeError('This launcher requires Qwen Q4_K_XL v31')
-    shards = sorted(Path(shard['name']).name for shard in receipt['shards'])
-    if len(shards) != 4 or not all('-UD-Q4_K_XL-' in name for name in shards):
-        raise RuntimeError('Unexpected Q4_K_XL source shards')
+    resolved = config if '_resolved_model' in config else tc.resolve_tunnel_config(config)
+    model_info = resolved['_resolved_model']
+    model = Path(resolved['head']['model_root'])
+    receipt_path = model / 'pack-receipt.json'
+    shards = list(model_info.get('shards') or [])
+    revision = model_info.get('revision') or ''
+    if receipt_path.is_file():
+        receipt = read_json(receipt_path)
+        revision = revision or receipt.get('revision') or ''
+        if not shards and receipt.get('shards'):
+            shards = sorted(Path(shard['name']).name for shard in receipt['shards'])
+    if not shards and (model / 'gguf').is_dir():
+        shards = sorted(p.name for p in (model / 'gguf').glob('*.gguf'))
+    if not shards:
+        raise RuntimeError(f'No GGUF shards found under {model / "gguf"} or pack-receipt.json')
 
-    if len(ids) + max_tokens > CONTEXT:
-        raise ValueError(f'{len(ids)} input + {max_tokens} output tokens exceeds {CONTEXT}')
+    context = int(resolved['context'])
+    if len(ids) + max_tokens > context:
+        raise ValueError(f'{len(ids)} input + {max_tokens} output tokens exceeds {context}')
+
+    kv_format = str(resolved['kv_format'])
+    kv_resident = int(resolved['kv_resident'])
+    vram_reserve_mib = int(resolved['vram_reserve_mib'])
+    ram_headroom_gib = int(resolved['ram_headroom_gib'])
+    ple_io = str(model_info['ple'].get('io', 'direct'))
+
+    common_args = [
+        '--serve', '--pack', 'pack', '--native', shards[0], '--ple-gguf', shards[-1], '--ple-io', ple_io,
+        '--expert-profile', 'expert-profile.bin', '--resident-experts', '--resident-budget-gib', '44',
+        '--no-prefill-borrow', '--expert-cache', '1700', '--prefill', '64', '--max-context', str(context),
+        '--kv', kv_format, '--kv-resident', str(kv_resident), '--vram-reserve-mib', str(vram_reserve_mib), '--pool-workers', '2',
+        '--adapt-every', '0', '--adapt-swaps', '0', '--pcie-frac', '0', '--conversation-cache-mib', '0',
+        '--spec', '2', '--suffix-draft', '0', '--lookup-max-t', '0', '--lookup-chain', '0', '--stats',
+    ]
 
     work = {
-        'status': 'workload', 'version': '0.1.69', 'model_revision': REVISION,
+        'status': 'workload', 'version': '0.1.69', 'model_revision': revision,
         'prompt_ids': ids, 'requested_tokens': max_tokens, 'eos_ids': sorted(eos_ids),
         'reasoning_effort': 'medium' if thinking else 'off', 'reasoning_budget_tokens': thinking,
-        'common_args': [
-            '--serve', '--pack', 'pack', '--native', shards[0], '--ple-gguf', shards[-1], '--ple-io', 'direct',
-            '--expert-profile', 'expert-profile.bin', '--resident-experts', '--resident-budget-gib', '44',
-            '--no-prefill-borrow', '--expert-cache', '1700', '--prefill', '64', '--max-context', str(CONTEXT),
-            '--kv', 'k8v4', '--kv-resident', '32768', '--vram-reserve-mib', '640', '--pool-workers', '2',
-            '--adapt-every', '0', '--adapt-swaps', '0', '--pcie-frac', '0', '--conversation-cache-mib', '0',
-            '--spec', '2', '--suffix-draft', '0', '--lookup-max-t', '0', '--lookup-chain', '0', '--stats',
-        ],
+        'common_args': common_args,
         'environment': {
             'STRATA_UNBUFFERED_LOAD': '1', 'STRATA_ROUTE_PRIOR': '0', 'STRATA_VRAM_FREE': 'device',
-            'STRATA_ROUTE_TAIL_SKIP': '0', 'STRATA_RESIDENT_HEADROOM_GIB': '5', 'STRATA_RESIDENT_PIN': '1',
+            'STRATA_ROUTE_TAIL_SKIP': '0', 'STRATA_RESIDENT_HEADROOM_GIB': str(ram_headroom_gib), 'STRATA_RESIDENT_PIN': '1',
             'STRATA_ARENA_RAM_FALLBACK': '0', 'STRATA_ADAPT_FETCH': '0', 'STRATA_PREFILL_CPU_SHARE': '0',
         },
     }
@@ -148,19 +194,26 @@ def build_workload(options, config, prompt):
     return make_workload(config, ids, options.max_tokens, eos, options.thinking, close[0]), tokenizer
 
 
-def stage_profiles(source, folder):
+def stage_profiles(source, folder, *, cut=None, layers=None, experts_per_layer=None, expected_sha256=_UNSET):
     stage = runpy.run_path(str(STAGE))
-    layers, experts = stage['LAYERS'], stage['EXPERTS_PER_LAYER']
-    pairs = stage['read_expert_profile'](Path(source), expected_sha256=RANKING_SHA256)
-    if len(pairs) != layers * experts:
+    total_layers = int(layers if layers is not None else stage['LAYERS'])
+    experts = int(experts_per_layer if experts_per_layer is not None else stage['EXPERTS_PER_LAYER'])
+    split_cut = int(cut if cut is not None else CUT)
+    if not 2 <= split_cut < total_layers:
+        raise ValueError(f'cut must be between 2 and {total_layers - 1}')
+    pin_sha = RANKING_SHA256 if expected_sha256 is _UNSET else expected_sha256
+    pairs = stage['read_expert_profile'](
+        Path(source), layers=total_layers, experts_per_layer=experts, expected_sha256=pin_sha,
+    )
+    if len(pairs) != total_layers * experts:
         raise RuntimeError('The model expert profile must rank every expert')
     profiles = {}
-    for role, begin, end in (('head', 0, CUT), ('tail', CUT, layers)):
+    for role, begin, end in (('head', 0, split_cut), ('tail', split_cut, total_layers)):
         owned = [pair for pair in pairs if begin <= pair[0] < end]
         count = len(owned)
-        blob = struct.pack('<4s5I', b'STRP', 1, layers, experts, count, count)
+        blob = struct.pack('<4s5I', b'STRP', 1, total_layers, experts, count, count)
         blob += b''.join(struct.pack('<HH', *pair) for pair in owned)
-        ranks = [-1] * (layers * experts)
+        ranks = [-1] * (total_layers * experts)
         for rank, (layer, expert) in enumerate(owned):
             ranks[layer * experts + expert] = rank
         blob += struct.pack(f'<{len(ranks)}i', *ranks)
@@ -174,48 +227,73 @@ def stage_options(stage, role, placement=PLACEMENT):
     budget_slots, fixed_count, ram_gib = placement[role]
     args = ['--resident-gib', str(ram_gib), '--expert-slots', str(budget_slots),
             '--fixed-gpu-experts', str(fixed_count)]
-    for item in ('engine', 'bridge', 'model_root', 'runtime_dir', 'profile', 'ple_table'):
+    for item in ('engine', 'bridge', 'model_root', 'runtime_dir', 'profile'):
         args.extend(('--' + item.replace('_', '-'), str(stage[item])))
+    if stage.get('ple_table'):
+        args.extend(('--ple-table', str(stage['ple_table'])))
     return args
 
 
 def run_dual(config, folder, workfile, vision_grid=None, embeddings=None, on_token=None):
-    head, tail = config['head'], config['tail']
-    verify_table(head['ple_table'])
+    resolved = config if '_resolved_model' in config else tc.resolve_tunnel_config(config)
+    model_info = resolved['_resolved_model']
+    placement = resolved['_resolved_placement']
+    cut = int(resolved['cut'])
+    layers = int(model_info['layers'])
+    experts_per_layer = int(model_info['experts_per_layer'])
+    head, tail = resolved['head'], resolved['tail']
+    ple_cfg = model_info['ple']
+    verify_table(head.get('ple_table'), ple_cfg=ple_cfg)
     engines = {'strata', 'strata-vision', 'strata-dsv41', 'llama-server'}
     processes = csv.reader(checked(['tasklist.exe', '/FO', 'CSV', '/NH'], 15).splitlines())
     if any(Path(row[0]).stem.lower() in engines for row in processes if row):
-        raise RuntimeError('The 5070 is already running an inference engine')
-    connection = read_json(config['connection'])
-    ip = str(ipaddress.IPv4Address(config.get('bridge_ip', connection['host'])))
-    port = int(config['bridge_port'])
+        raise RuntimeError(f'The head host ({head.get("name", "head")}) is already running an inference engine')
+    connection = read_json(resolved['connection'])
+    ip = str(ipaddress.IPv4Address(resolved.get('bridge_ip', connection['host'])))
+    port = int(resolved['bridge_port'])
     if not 1024 <= port <= 65535:
         raise ValueError('bridge_port must be between 1024 and 65535')
-    remote_table = ps_literal(tail['ple_table'])
     names = ','.join(ps_literal(name) for name in sorted(engines))
+    ple_check = ''
+    if tail.get('ple_table') and ple_cfg.get('enabled', True) and ple_cfg.get('verify') != 'none':
+        remote_table = ps_literal(tail['ple_table'])
+        if ple_cfg.get('verify') == 'pinned' and ple_cfg.get('bytes') and ple_cfg.get('sha256'):
+            ple_check = (
+                f"$p={remote_table}; $i=Get-Item -LiteralPath $p; "
+                "$r=Get-Content -LiteralPath ($p+'.verified.json') -Raw | ConvertFrom-Json; "
+                f"if ($i.Length -ne {int(ple_cfg['bytes'])} -or $r.bytes -ne {int(ple_cfg['bytes'])} "
+                f"-or $r.sha256 -ne '{ple_cfg['sha256']}' -or $r.mtime_ticks -ne $i.LastWriteTimeUtc.Ticks) "
+                "{ throw 'The tail PLE table has not been verified' }; "
+            )
+        else:
+            ple_check = (
+                f"$p={remote_table}; if (-not (Test-Path -LiteralPath $p -PathType Leaf)) "
+                "{ throw 'The tail PLE table is missing' }; "
+            )
     ready = remote(connection, f"if (Get-Process -Name {names} -ErrorAction SilentlyContinue) "
-                   "{ throw 'The 3060 is already running an inference engine' }; "
-                   f"$p={remote_table}; $i=Get-Item -LiteralPath $p; "
-                   "$r=Get-Content -LiteralPath ($p+'.verified.json') -Raw | ConvertFrom-Json; "
-                   f"if ($i.Length -ne {PLE_BYTES} -or $r.bytes -ne {PLE_BYTES} "
-                   f"-or $r.sha256 -ne '{PLE_SHA256}' -or $r.mtime_ticks -ne $i.LastWriteTimeUtc.Ticks) "
-                   "{ throw 'The 3060 Q8_0 table has not been verified' }; "
-                   f"if (Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue) "
+                   "{ throw 'The tail host is already running an inference engine' }; "
+                   + ple_check
+                   + f"if (Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue) "
                    "{ throw 'The configured bridge port is in use' }; 'ready'")
     if ready != 'ready':
-        raise RuntimeError('The 3060 failed its table and bridge preflight')
+        raise RuntimeError('The tail host failed its table and bridge preflight')
 
-    profiles = stage_profiles(head['profile'], folder)
-    common = ['--run-id', folder.name, '--ip', ip, '--port', str(port), '--cut', str(CUT), '--spec-width', '1',
-              '--request-timeout', str(TIMEOUT), '--require-resident-experts']
+    profiles = stage_profiles(
+        head['profile'], folder, cut=cut, layers=layers, experts_per_layer=experts_per_layer,
+        expected_sha256=model_info.get('profile_sha256'),
+    )
+    common = ['--run-id', folder.name, '--ip', ip, '--port', str(port), '--cut', str(cut),
+              '--layers', str(layers), '--experts-per-layer', str(experts_per_layer),
+              '--row-bytes', str(model_info['row_bytes']), '--prefill-row-bytes', str(model_info['prefill_row_bytes']),
+              '--spec-width', '1', '--request-timeout', str(TIMEOUT), '--require-resident-experts']
     remote_args = ['tail', *common, *stage_options(tail | {'engine': '{input:engine}', 'bridge': '{input:bridge}',
-                                                        'profile': '{input:profile}'}, 'tail'),
+                                                        'profile': '{input:profile}'}, 'tail', placement),
                    '--workload', '{input:workload}', '--output-dir', '{outDir}']
 
     def job(args, timeout):
-        return json.loads(checked([config['node'], config['queue'], 'job', *args], timeout))
+        return json.loads(checked([resolved['node'], resolved['queue'], 'job', *args], timeout))
 
-    inputs = {'script': STAGE, 'engine': config['tail_engine_file'], 'bridge': head['bridge'],
+    inputs = {'script': STAGE, 'engine': resolved['tail_engine_file'], 'bridge': head['bridge'],
               'profile': profiles['tail'][0], 'workload': workfile}
     if vision_grid is not None:
         inputs['grid'] = vision_grid
@@ -223,10 +301,10 @@ def run_dual(config, folder, workfile, vision_grid=None, embeddings=None, on_tok
     inputs_args = [arg for name, path in inputs.items() for arg in ('--input', f'{name}={path}')]
     params = folder / 'worker-params.json'
     write_json(params, {'interpreter': 'python', 'timeoutMinutes': 70, 'args': remote_args})
-    print('Starting 3060 through the registered worker queue...', flush=True)
+    print(f'Starting tail ({tail.get("name", "tail")}) through the registered worker queue...', flush=True)
     job_id = job(['new', '--scope', 'admin', '--stage', 'EVAL', '--runner', 'script', '--agent', 'codex',
                   *inputs_args, '--params', str(params), '--submit'], 180)['jobId']
-    print(f'3060 job {job_id}', flush=True)
+    print(f'Tail job {job_id}', flush=True)
 
     deadline = time.monotonic() + 330
     tail_status = ("$p=Join-Path $env:LOCALAPPDATA 'StrataTunnel/monitor/tail.json'; "
@@ -237,15 +315,15 @@ def run_dual(config, folder, workfile, vision_grid=None, embeddings=None, on_tok
         if phase == 'ready':
             break
         if phase == 'failed':
-            raise RuntimeError(f'3060 job {job_id} failed before generation. Check the worker cache log.')
+            raise RuntimeError(f'Tail job {job_id} failed before generation. Check the worker cache log.')
         time.sleep(2)
     else:
         state = job(['status', job_id], 30)['state']
-        raise RuntimeError(f'3060 did not confirm expert residency. Job {job_id} is {state}.')
+        raise RuntimeError(f'Tail did not confirm expert residency. Job {job_id} is {state}.')
 
-    print('3060 verified its experts. Starting 5070...', flush=True)
+    print(f'Tail verified its experts. Starting head ({head.get("name", "head")})...', flush=True)
     argv = [sys.executable, '-u', str(STAGE), 'head', *common,
-            *stage_options(head | {'profile': profiles['head'][0]}, 'head'),
+            *stage_options(head | {'profile': profiles['head'][0]}, 'head', placement),
             '--workload', str(workfile), '--output-dir', str(OUTPUT)]
     if vision_grid is not None:
         argv.extend(('--vision-grid', str(vision_grid), '--vision-embeddings', str(embeddings)))
@@ -258,31 +336,32 @@ def run_dual(config, folder, workfile, vision_grid=None, embeddings=None, on_tok
                 if re.fullmatch(r'T \d+\n', line):
                     on_token(int(line[2:]))
             if process.wait():
-                failure = read_json(folder / 'head/stage.json').get('error', 'The 5070 worker failed')
+                failure = read_json(folder / 'head/stage.json').get('error', 'The head worker failed')
                 raise RuntimeError(failure)
     result = job(['watch', job_id, '--minutes', '4', '--poll', '5', '--pull'], 260)
     if result['state'] != 'verified':
-        raise RuntimeError(f'3060 job {job_id} ended in state {result["state"]}')
-    head = read_json(folder / 'head/stage.json')
-    tail = read_json(Path(result['localJobDir']) / 'out' / folder.name / 'tail/stage.json')
-    if (head['status'] != 'complete' or tail['status'] != 'complete' or head['host'] == tail['host']
-            or 'RTX 5070' not in head['gpu'] or 'RTX 3060' not in tail['gpu']
-            or head['layer_range'] != [0, CUT] or tail['layer_range'] != [CUT, 48]
-            or any(head[key] != tail[key] for key in ('run_id', 'model_revision', 'bridge_summary'))
-            or any(stage['profile_sha256'] != profiles[stage['role']][1] for stage in (head, tail))):
+        raise RuntimeError(f'Tail job {job_id} ended in state {result["state"]}')
+    head_rep = read_json(folder / 'head/stage.json')
+    tail_rep = read_json(Path(result['localJobDir']) / 'out' / folder.name / 'tail/stage.json')
+    if (head_rep['status'] != 'complete' or tail_rep['status'] != 'complete' or head_rep['host'] == tail_rep['host']
+            or head_rep['layer_range'] != [0, cut] or tail_rep['layer_range'] != [cut, layers]
+            or any(head_rep[key] != tail_rep[key] for key in ('run_id', 'model_revision', 'bridge_summary'))
+            or any(stage['profile_sha256'] != profiles[stage['role']][1] for stage in (head_rep, tail_rep))):
         raise RuntimeError('The two stage reports did not reconcile')
     if vision_grid is not None:
         expected = hashlib.sha256(vision_grid.read_bytes()).hexdigest()
-        if head.get('vision_grid_sha256') != expected or tail.get('vision_grid_sha256') != expected:
+        if head_rep.get('vision_grid_sha256') != expected or tail_rep.get('vision_grid_sha256') != expected:
             raise RuntimeError('The two stages used different vision position grids')
-    report = {'status': 'complete', 'job_id': job_id, 'ple_sha256': PLE_SHA256, 'head': head, 'tail': tail}
+    report = {'status': 'complete', 'job_id': job_id, 'cut': cut, 'layers': layers,
+              'ple_sha256': ple_cfg.get('sha256'), 'head': head_rep, 'tail': tail_rep}
     write_json(folder / 'relay.json', report)
-    return head
+    return head_rep
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
+    parser.add_argument('--cut', type=int, help='first layer on the tail, overriding config')
     request = parser.add_mutually_exclusive_group()
     request.add_argument('--prompt-file', type=Path)
     request.add_argument('--smoke', action='store_true')
@@ -300,9 +379,13 @@ def main():
         prompt = input('提示词 > ').strip()
     if not prompt or not 2 <= options.max_tokens <= 16_384 or not 0 <= options.thinking < options.max_tokens:
         parser.error('Enter a prompt, 2–16384 output tokens, and a thinking budget below the output limit')
-    config = read_json(options.config)
+    raw_config = read_json(options.config)
+    config = tc.resolve_tunnel_config(raw_config, base_dir=options.config.resolve().parent, overrides={'cut': options.cut})
+    model_info = config['_resolved_model']
     work, tokenizer = build_workload(options, config, prompt)
-    print(f'Q4_K_XL + Q8_0 | 31/17 | {len(work["prompt_ids"])} input / {options.max_tokens} max output', flush=True)
+    cut = config['cut']
+    layers = model_info['layers']
+    print(f'{model_info["name"]} | {cut}/{layers - cut} | {len(work["prompt_ids"])} input / {options.max_tokens} max output', flush=True)
     if options.dry_run:
         return
     folder = OUTPUT / uuid.uuid4().hex

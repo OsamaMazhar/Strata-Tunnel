@@ -27,19 +27,19 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
 
 
-def read_expert_profile(path, *, expected_sha256=None):
+def read_expert_profile(path, *, layers=LAYERS, experts_per_layer=EXPERTS_PER_LAYER, expected_sha256=None):
     data = path.read_bytes()
     if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError(f'Expert profile differs from the pinned ranking: {path}')
     if len(data) < 24:
         raise ValueError(f'Incomplete expert profile: {path}')
-    magic, version, layers, experts, slots, count = struct.unpack_from('<4s5I', data)
+    magic, version, p_layers, p_experts, slots, count = struct.unpack_from('<4s5I', data)
     ranked_end = 24 + 4 * count
-    if ((magic, version, layers, experts) != (b'STRP', 1, LAYERS, EXPERTS_PER_LAYER)
-            or not 0 < count <= slots or len(data) not in (ranked_end, ranked_end + 4 * layers * experts)):
+    if ((magic, version, p_layers, p_experts) != (b'STRP', 1, layers, experts_per_layer)
+            or not 0 < count <= slots or len(data) not in (ranked_end, ranked_end + 4 * p_layers * p_experts)):
         raise ValueError(f'Invalid expert profile header: {path}')
     pairs = list(struct.iter_unpack('<HH', data[24:ranked_end]))
-    if len(set(pairs)) != count or any(layer >= LAYERS or expert >= EXPERTS_PER_LAYER for layer, expert in pairs):
+    if len(set(pairs)) != count or any(layer >= layers or expert >= experts_per_layer for layer, expert in pairs):
         raise ValueError(f'Duplicate or out-of-range pair in expert profile: {path}')
     return pairs
 
@@ -85,7 +85,7 @@ class Child:
             argv, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding='utf-8', errors='replace', bufsize=1,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         self.reader = threading.Thread(target=self.read_lines, args=(log_path,), daemon=True)
         self.reader.start()
@@ -142,13 +142,16 @@ class Child:
 
 def worker_args(options, reference):
     root = options.model_root
-    receipt = read_json(root / 'pack-receipt.json')
-    if receipt['revision'] != reference['model_revision']:
-        raise RuntimeError('Model revision differs from the reference')
-    for shard in receipt['shards']:
-        path = root / 'gguf' / Path(shard['name']).name
-        if not path.is_file() or path.stat().st_size != shard['size']:
-            raise RuntimeError(f'Missing model shard or incorrect size: {path}')
+    receipt_path = root / 'pack-receipt.json'
+    if receipt_path.is_file():
+        receipt = read_json(receipt_path)
+        expected_rev = reference.get('model_revision')
+        if expected_rev and receipt.get('revision') and receipt['revision'] != expected_rev:
+            raise RuntimeError('Model revision differs from the reference')
+        for shard in receipt.get('shards', []):
+            path = root / 'gguf' / Path(shard['name']).name
+            if not path.is_file() or (shard.get('size') and path.stat().st_size != shard['size']):
+                raise RuntimeError(f'Missing model shard or incorrect size: {path}')
 
     values = {
         '--pack': root / 'pack',
@@ -164,15 +167,28 @@ def worker_args(options, reference):
     if options.spec_width == 2 and not any(key in args for key in ('--spec-split', '--no-spec-split')):
         args.append('--spec-split')
     for key in ('--native', '--ple-gguf'):
-        values[key] = root / 'gguf' / Path(args[args.index(key) + 1]).name
+        if key in args:
+            values[key] = root / 'gguf' / Path(args[args.index(key) + 1]).name
     if options.ple_table is not None:
-        values['--ple-gguf'] = options.ple_table
+        if '--ple-gguf' in args:
+            values['--ple-gguf'] = options.ple_table
+        else:
+            args.extend(['--ple-gguf', str(options.ple_table)])
     for key, value in values.items():
-        args[args.index(key) + 1] = str(value)
+        if key in args:
+            args[args.index(key) + 1] = str(value)
     for path in (root / 'pack' / 'dense.bin', root / 'pack' / 'index.txt', options.profile):
         if not path.is_file():
             raise RuntimeError(f'Missing worker input: {path}')
     return args
+
+
+def configure_runtime_env(env, runtime_dir):
+    if os.name == 'nt':
+        env['PATH'] = str(runtime_dir) + os.pathsep + env.get('PATH', '')
+    else:
+        existing = env.get('LD_LIBRARY_PATH', '')
+        env['LD_LIBRARY_PATH'] = str(runtime_dir) + (os.pathsep + existing if existing else '')
 
 
 def configure_dflash(options, args, env):
@@ -187,7 +203,11 @@ class ResidentStage:
     def __init__(self, options):
         self.options = options
         self.role = options.role
-        self.begin, self.end = (0, options.cut) if self.role == 'head' else (options.cut, LAYERS)
+        self.layers = options.layers
+        self.experts_per_layer = options.experts_per_layer
+        self.row_bytes = options.row_bytes
+        self.prefill_row_bytes = options.prefill_row_bytes
+        self.begin, self.end = (0, options.cut) if self.role == 'head' else (options.cut, self.layers)
         self.folder = options.output_dir / options.run_id / self.role
         self.folder.mkdir(parents=True)
         self.status = StageStatus(options, [self.begin, self.end])
@@ -195,8 +215,8 @@ class ResidentStage:
         self.requests = 0
         self.status.update('starting')
         try:
-            pairs = read_expert_profile(options.profile)
-            owned = (self.end - self.begin) * EXPERTS_PER_LAYER
+            pairs = read_expert_profile(options.profile, layers=self.layers, experts_per_layer=self.experts_per_layer)
+            owned = (self.end - self.begin) * self.experts_per_layer
             if len(pairs) != owned or any(not self.begin <= layer < self.end for layer, _ in pairs):
                 raise RuntimeError('The resident profile must contain every owned expert and no foreign layers')
             reference = read_json(options.workload)
@@ -210,7 +230,7 @@ class ResidentStage:
                 env['STRATA_TUNNEL_PREFILL_ROWS'] = str(options.prefill_batch)
             if options.spec_width > 1:
                 configure_dflash(options, args, env)
-            env['PATH'] = str(options.runtime_dir) + os.pathsep + env['PATH']
+            configure_runtime_env(env, options.runtime_dir)
             operation = 'tcp-connect-resident' if self.role == 'head' else 'tcp-listen-resident'
             self.bridge = Child([str(options.bridge), operation, options.run_id, str(options.port), options.ip],
                                 self.folder / 'bridge.log', history_limit=80)
@@ -221,7 +241,7 @@ class ResidentStage:
             gpu, foreign_gpu, ram, foreign_ram, ram_bytes = map(int, cache.split()[1:])
             if foreign_gpu or foreign_ram or gpu != options.fixed_gpu_experts or gpu + ram != owned:
                 raise RuntimeError(f'Resident expert layout failed: {cache}; expected {options.fixed_gpu_experts} GPU and {owned} total')
-            self.worker.expect(f'SHM_READY {self.role} {self.pid} {self.begin} {self.end} {ROW_BYTES}', 15, self.bridge)
+            self.worker.expect(f'SHM_READY {self.role} {self.pid} {self.begin} {self.end} {self.row_bytes}', 15, self.bridge)
             self.status.update('ready', worker_pid=self.pid, expert_gpu_slots=gpu, expert_ram_slots=ram,
                                expert_ram_bytes=ram_bytes, context_tokens=int(args[args.index('--max-context') + 1]))
         except BaseException:
@@ -243,10 +263,10 @@ class ResidentStage:
         width = self.options.prefill_batch
         if (not 0 <= reused < steps or not 0 <= rows < steps - reused or (rows and not width) or
                 (rows and frames != (rows + width - 1) // width) or
-                prefill_bytes != rows * PREFILL_ROW_BYTES or
+                prefill_bytes != rows * self.prefill_row_bytes or
                 not 0 <= accepted <= offered or verified > steps - reused - rows or
                 read_bytes != [0] * (steps - reused) or
-                sent != (steps - reused - rows - verified) * ROW_BYTES + prefill_bytes + window_bytes):
+                sent != (steps - reused - rows - verified) * self.row_bytes + prefill_bytes + window_bytes):
             raise RuntimeError('Resident request had expert SSD reads or an invalid hand-off count')
         self.bridge.expect(f'BRIDGED {steps} {sent}', 15, self.worker)
         if feedback_bytes:
@@ -433,10 +453,10 @@ def run_stage(options):
             raise RuntimeError('Use a reference with a complete list of greedy output tokens')
     args = worker_args(options, reference)
     head = options.role == 'head'
-    begin, end = (0, options.cut) if head else (options.cut, LAYERS)
-    owned_experts = (end - begin) * EXPERTS_PER_LAYER
+    begin, end = (0, options.cut) if head else (options.cut, options.layers)
+    owned_experts = (end - begin) * options.experts_per_layer
     if options.fixed_gpu_experts is not None:
-        pairs = read_expert_profile(options.profile)
+        pairs = read_expert_profile(options.profile, layers=options.layers, experts_per_layer=options.experts_per_layer)
         if len(pairs) != owned_experts or any(not begin <= layer < end for layer, _ in pairs):
             raise RuntimeError(f'The fixed profile must list all {owned_experts} owned experts and no foreign layers')
     steps = len(prompt) + count - 1
@@ -460,7 +480,7 @@ def run_stage(options):
                 args.extend(['--mtp', str(options.mtp_runtime),
                              '--mtp-window', args[args.index('--max-context') + 1],
                              '--spec-min-p', str(options.draft_conf)])
-    env['PATH'] = str(options.runtime_dir) + os.pathsep + env['PATH']
+    configure_runtime_env(env, options.runtime_dir)
     device = subprocess.check_output(['nvidia-smi', '-i', '0', '--query-gpu=name,pci.bus_id,driver_version',
                                       '--format=csv,noheader'], encoding='utf-8').strip()
 
@@ -495,12 +515,12 @@ def run_stage(options):
 
         worker = Child([str(options.engine), *args], folder / 'worker.log', env, stdin=head)
         pid = worker.process.pid
-        marker = f'SHM_READY {options.role} {pid} {begin} {end} {ROW_BYTES}'
+        marker = f'SHM_READY {options.role} {pid} {begin} {end} {options.row_bytes}'
         cache = worker.expect(r'SHM_CACHE \d+ \d+ \d+ \d+ \d+', 300, bridge)
         gpu_slots, foreign_gpu, ram_slots, foreign_ram, ram_bytes = map(int, cache.split()[1:])
         report.update(expert_cache=cache, expert_gpu_slots=gpu_slots, expert_ram_slots=ram_slots,
                       foreign_gpu_experts=foreign_gpu, foreign_ram_experts=foreign_ram, expert_ram_bytes=ram_bytes)
-        if foreign_gpu or foreign_ram or not gpu_slots or not ram_slots:
+        if foreign_gpu or foreign_ram or not gpu_slots or (not ram_slots and gpu_slots < owned_experts):
             raise RuntimeError('Worker expert cache was not restricted to its own layers')
         if options.fixed_gpu_experts is not None and gpu_slots != options.fixed_gpu_experts:
             raise RuntimeError(f'Fixed GPU profile needs {options.fixed_gpu_experts} experts, loaded {gpu_slots}')
@@ -536,14 +556,14 @@ def run_stage(options):
         worker.wait(25)
         bridge.wait(25)
         observed_steps, logical_bytes = map(int, completion.groups())
-        if logical_bytes != observed_steps * ROW_BYTES or not len(prompt) <= observed_steps <= steps:
+        if logical_bytes != observed_steps * options.row_bytes or not len(prompt) <= observed_steps <= steps:
             raise RuntimeError('Invalid committed position count')
         if not options.workload and observed_steps != steps:
             raise RuntimeError('Parity reference ended before its requested length')
         steps = observed_steps
         generated = steps - len(prompt) + 1
         report['generated_tokens'] = generated
-        activation_bytes = steps * ROW_BYTES
+        activation_bytes = steps * options.row_bytes
         if options.spec_width > 1:
             stats = [line for line in worker.lines if line.startswith('SHM_SPEC ')]
             if len(stats) != 1:
@@ -616,7 +636,11 @@ def parse_options(argv=None):
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--ip', default='127.0.0.1', help='exact numeric IPv4 to bind or connect')
     parser.add_argument('--port', type=int, default=0)
-    parser.add_argument('--cut', type=int, default=DEFAULT_CUT, help='first Flash-Next layer on the tail')
+    parser.add_argument('--cut', type=int, default=DEFAULT_CUT, help='first layer on the tail')
+    parser.add_argument('--layers', type=int, default=LAYERS, help='total model layers (default 48)')
+    parser.add_argument('--experts-per-layer', type=int, default=EXPERTS_PER_LAYER, help='routed experts per layer (default 512)')
+    parser.add_argument('--row-bytes', type=int, default=ROW_BYTES, help='handoff activation bytes per decode row (default 51216)')
+    parser.add_argument('--prefill-row-bytes', type=int, default=PREFILL_ROW_BYTES, help='handoff bytes per prefill row (default 40964)')
     parser.add_argument('--expert-slots', type=int)
     parser.add_argument('--fixed-gpu-experts', type=int,
                         help='require this many GPU experts from a complete, stage-only ranked profile')
@@ -686,11 +710,14 @@ def parse_options(argv=None):
         parser.error('--run-id must be 32 hexadecimal digits')
     if not 0 <= options.port <= 65535 or (options.role == 'head' and not options.port):
         parser.error('Invalid TCP port, or missing head --port')
-    if not 2 <= options.cut < LAYERS:
-        parser.error(f'--cut must be between 2 and {LAYERS - 1}')
-    if not 1 <= options.expert_slots <= 2600:
-        parser.error('--expert-slots must be between 1 and 2600')
-    if options.fixed_gpu_experts is not None and not 1 <= options.fixed_gpu_experts <= LAYERS * EXPERTS_PER_LAYER:
+    if options.layers < 4 or options.experts_per_layer < 1 or options.row_bytes < 16 or options.prefill_row_bytes < 16:
+        parser.error('Invalid model geometry options (--layers/--experts-per-layer/--row-bytes/--prefill-row-bytes)')
+    total_experts = options.layers * options.experts_per_layer
+    if not 2 <= options.cut < options.layers:
+        parser.error(f'--cut must be between 2 and {options.layers - 1}')
+    if not 1 <= options.expert_slots <= total_experts:
+        parser.error(f'--expert-slots must be between 1 and {total_experts}')
+    if options.fixed_gpu_experts is not None and not 1 <= options.fixed_gpu_experts <= total_experts:
         parser.error('--fixed-gpu-experts is out of range')
     if not 1 <= options.resident_gib < 2**34:
         parser.error('--resident-gib must be at least 1 and fit the engine byte counter')

@@ -1,21 +1,23 @@
 # 双机部署指南 / Dual-host deployment
 
-Strata-Tunnel 把一个 Qwen3.8-Flash-Next v3.1 UD-Q4_K_XL 模型按层分给两台机器。5070 主机负责第 0–30 层并提供 API，3060 从机负责第 31–47 层。两端各自持有本段的 KV 和专家，跨机 TCP 桥接传递层间激活和验证所需的数据。只在主机执行 `run-tunnel.cmd`，它会启动从机并等待两端就绪。
+Strata-Tunnel 把一个 Strata MoE 模型按配置的 `cut` 切层分给两台 **CUDA 13+** 机器（以 RTX 5070 + RTX 3060 实测 31/17 为参考基线，任意不同显存/内存的双卡均可通过 `tunnel-doctor.py` 自动算参并配置切层）。两端各自持有本段的 KV 和专家，跨机 TCP 桥接传递层间激活和验证所需的数据。只在主机执行 `run-tunnel.cmd`，它会经 SSH/SFTP 部署并启动从机、等待两端就绪。
 
-Run the [CMD quickstart](../README.md#windows-cmd-快速开始) on the head. The
-standard resident path uses Windows x64 and NVIDIA CUDA on both hosts, matching
-model files on their local disks, SSH/SFTP on TCP 22, and a separate TCP layer
-bridge on the tail. SMB and an external job agent are optional. Clients send
-requests to a single OpenAI-compatible endpoint on the head. The role and port
-tables apply to the text and vision presets.
+Run `python tunnel-doctor.py` first to verify SSH/SFTP, bridge TCP reachability,
+CUDA 13+ runtime DLLs, and live free VRAM/RAM on both hosts, and to generate a
+decoupled `tunnel.json` with recommended `cut`, `head_experts`, `tail_experts`,
+and RAM budgets. Then run the [CMD quickstart](../README.md#windows-cmd-快速开始)
+on the head. The resident path currently targets Windows x64 + NVIDIA CUDA 13+
+on both hosts, while the config schema and SSH transport also carry `platform:
+"linux"` and `backend: "basalt"` fields for upcoming Linux/Basalt workers.
+Clients send requests to a single OpenAI-compatible endpoint on the head.
 
 ## 两端准备
 
-| 条件 | 主机，RTX 5070 | 从机，RTX 3060 |
+| 条件 | 主机（Head） | 从机（Tail） |
 | --- | --- | --- |
-| 系统和运行时 | Windows x64、支持所用 CUDA 的 NVIDIA 驱动和 CUDA DLL、Python 3.11+、OpenSSH Client。构建还需要 Git、VS 2022 C++ Build Tools、CMake、Ninja 和 CUDA 13 Toolkit。 | Windows x64、支持所用 CUDA 的 NVIDIA 驱动和 CUDA DLL、OpenSSH Server（含 SFTP）。SSH 登录账户的 `PATH` 要能找到 `python.exe`（3.11+）和 Windows PowerShell。 |
-| 实测硬件 | 12 GiB 显存、64 GiB 系统 RAM；默认引擎构建是 SM120。 | 12 GiB 显存、32 GiB 系统 RAM；用 `build-shm-engine.cmd sm86` 在主机构建从机引擎。 |
-| 本机模型 | 同一固定版本的四个 GGUF 分片、Q8_0 Engram、原生 pack 和本机校验回执。 | 同样的模型版本和资产，路径可与主机不同。SSH 账户必须能读模型和 CUDA DLL，并能写 `C:\Strata-Tunnel`。 |
+| 系统和运行时 | Windows x64（或预留 Linux）、支持 **CUDA 13+** 的 NVIDIA 驱动和 cuBLAS DLL、Python 3.11+、OpenSSH Client。构建还需要 Git、VS 2022 C++ Build Tools、CMake、Ninja 和 CUDA 13+ Toolkit。 | Windows x64（或预留 Linux）、支持 **CUDA 13+** 的 NVIDIA 驱动和 cuBLAS DLL、OpenSSH Server（含 SFTP）。SSH 登录账户的 `PATH` 要能找到 `python.exe`（3.11+）和 Windows PowerShell。 |
+| 实测参考硬件 | RTX 5070 12 GiB 显存、64 GiB 系统 RAM（SM120）。任意 CUDA 13+ 卡可用 `build-shm-engine.cmd sm<NN>` 构建对应引擎。 | RTX 3060 12 GiB 显存、32 GiB 系统 RAM（`build-shm-engine.cmd sm86`）。其他卡按 `tunnel-doctor.py` 提示的 `sm<NN>` 重编。 |
+| 本机模型 | 同一固定版本的 GGUF 分片、原生 pack 和本机校验回执（可选独立 Engram/PLE）。 | 同样的模型版本和资产，路径可与主机不同。SSH 账户必须能读模型和 CUDA 13 DLL，并能写 `tail.remote_dir`（默认 `C:\Strata-Tunnel`）。 |
 | 可选资产 | 图文需要兼容的 `strata-vision.exe`、BF16 mmproj 和同版 tokenizer GGUF。DFlash2 需要匹配的 selector pack 和词表。 | 视觉和草稿资产留在主机，从机会完成本段目标模型计算。 |
 
 每台机器至少为四个 GGUF 和 Engram 留约 **166 GB（154 GiB）** 本地磁盘空间，另留 pack、临时文件和可选资产的空间。用 `prepare-tunnel-assets.py --role head` 或 `--role tail` 生成对应机器的回执。模型会在启动时从各自磁盘加载。全驻留检查通过后，目标专家由本机 VRAM/RAM 服务，Engram 可按需读取。启动前为两端内存和显存留足余量。 [构建、下载与准备命令](../README.md#构建和准备文件)
