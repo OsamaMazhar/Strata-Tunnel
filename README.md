@@ -13,7 +13,9 @@ preflight + auto-sizing via `tunnel-doctor.py`.
 
 Start with `python tunnel-doctor.py` and the [deployment guide](docs/deployment.md)
 for the two host roles, CUDA 13+ runtime checks, SSH/SFTP setup, required ports,
-direct Ethernet, and API access from a third machine. The [IQ3 24/24 preset](#build-and-run-the-dflash2-preset) below is a
+direct Ethernet, and API access from a third machine.
+
+**Live demo video (ZH/EN audio & subtitles):** [RTX 5070 + RTX 3060 Dual-Host Live Test on YouTube](https://youtu.be/OzyuzYeT3lU) · [中文图文拆解与在线可玩演示](https://www.parisberries.com/zh-hans/articles/strata-tunnel-dual-host-2026-11-30/) · [English Write-up](https://www.parisberries.com/en/articles/strata-tunnel-dual-host-2026-11-30/) The [IQ3 24/24 preset](#build-and-run-the-dflash2-preset) below is a
 separate single-request benchmark. Using the bridge with another inference
 engine requires an adapter for its layer boundary, activation layout, and
 state commit logic.
