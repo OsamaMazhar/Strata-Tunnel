@@ -21,12 +21,14 @@ struct Transfer {
         }
         require(request.cut == cut && request.position == count &&
                 (request.kind == Kind::activation || request.kind == Kind::window ||
+                 (resident && (request.kind == Kind::prefill || request.kind == Kind::checkpoint)) ||
                  (request.kind == Kind::finish && count != 0)), "Unexpected bridge request");
     }
 
     bool record(const Header& request, const Header& response, const void* reply) {
         if (request.kind == Kind::shutdown) return false;
-        if (request.kind == Kind::begin) { active = true; return true; }
+        if (request.kind == Kind::begin) { count = request.position; active = true; return true; }
+        if (request.kind == Kind::checkpoint) return true;
         if (request.kind == Kind::finish) {
             if (!resident) return false;
             report();
@@ -42,6 +44,8 @@ struct Transfer {
             require(verdict.keep > 0 && verdict.keep <= static_cast<uint32_t>(request.input), "Invalid verdict commit length");
             count += verdict.keep;
             feedback += response.bytes;
+        } else if (request.kind == Kind::prefill) {
+            count += static_cast<uint32_t>(request.input);
         } else {
             ++count;
         }
@@ -181,6 +185,26 @@ static int check() {
     transfer.record(batch, response, &accepted);
     transfer.check_request(frame(Kind::finish, 24, 2, -1, 0));
     require(sent == received && transfer.count == 2 && transfer.total == sent.size(), "SHM speculative protocol check failed");
+
+    Transfer resident(true);
+    const auto begin = frame(Kind::begin, 24, 0, -1, 0);
+    const auto begun = frame(Kind::begun, begin.cut, 0, -1, 0);
+    resident.check_request(begin);
+    check_reply(begin, begun);
+    resident.record(begin, begun, nullptr);
+
+    sent.assign(max_prefill * 40964, 0x3C);
+    received.resize(sent.size());
+    const auto prompt = frame(Kind::prefill, begin.cut, 0, max_prefill, static_cast<uint32_t>(sent.size()));
+    owner.send(prompt, sent.data());
+    const auto chunk = peer.receive(received.data(), received.size(), 1000);
+    resident.check_request(chunk);
+    peer.send(frame(Kind::prefilled, chunk.cut, chunk.position, chunk.input, 0), nullptr);
+    const auto prefilled = owner.receive(nullptr, 0, 1000);
+    check_reply(prompt, prefilled);
+    resident.record(chunk, prefilled, nullptr);
+    resident.check_request(frame(Kind::activation, chunk.cut, max_prefill, 19, 51216));
+    require(sent == received && resident.count == max_prefill && resident.total == sent.size(), "SHM prompt protocol check failed");
     return 0;
 }
 

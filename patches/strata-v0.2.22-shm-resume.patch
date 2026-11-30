@@ -1,0 +1,84 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -13590,7 +13590,7 @@
+                 const bool resident = std::getenv("STRATA_TUNNEL_RESIDENT") != nullptr;
+                 const char* grid_file = std::getenv("STRATA_TUNNEL_VISION_GRID");
+                 const char* embeddings_file = std::getenv("STRATA_TUNNEL_VISION_EMBEDDINGS");
+-                strata_tunnel::require(resident ? o.vision && !speculate && !grid_file && !embeddings_file :
++                strata_tunnel::require(resident ? o.vision && !mtp_draft && !grid_file && !embeddings_file :
+                                        o.vision == (grid_file != nullptr) && (!grid_file || (!speculate && head == (embeddings_file != nullptr))),
+                                        "Tunnel vision requires a position grid on both stages and embeddings only on the head");
+                 strata_tunnel::VisionPrompt vision;
+@@ -13701,6 +13701,7 @@
+                     };
+                     return worker.run_spec(xcache, src, g.n_expert, row_bytes, verify, commit, draft, feedback);
+                 }
++                std::unique_ptr<strata_tunnel::Worker::ResidentDraft> resident_draft;
+ #if defined(STRATA_HAVE_DFLASH2)
+                 if (dflash) {
+                     const size_t dim_bytes = static_cast<size_t>(g.n_embd) * sizeof(float);
+@@ -13709,11 +13710,11 @@
+                     const size_t draft_pitch = head_tap_bytes + tail_tap_bytes;
+                     strata_tunnel::require((head ? head_tap_bytes : tail_tap_bytes) == 0 || local.tapping(),
+                                            "The target worker did not allocate its DFlash2 taps");
+-                    const auto feedback = [&](void* dest, int keep) {
++                    const auto feedback = [&, tail_tap_bytes](void* dest, int keep) {
+                         if (tail_tap_bytes != 0)
+                             check_copy(cudaMemcpy(dest, local.tap_dev(), keep * tail_tap_bytes, cudaMemcpyDeviceToHost));
+                     };
+-                    const auto draft = [&](const strata_tunnel::Window& window, int, uint32_t pos, const void* returned,
++                    const auto draft = [&, head_tap_bytes, tail_tap_bytes, draft_pitch](const strata_tunnel::Window& window, int, uint32_t pos, const void* returned,
+                                            strata_tunnel::Verdict& verdict) {
+                         auto* landing = reinterpret_cast<uint8_t*>(df2.landing());
+                         if (head_tap_bytes != 0)
+@@ -13739,7 +13740,9 @@
+                             verdict.drafts[verdict.proposals++] = drafts[i];
+                         }
+                     };
+-                    return worker.run_spec(xcache, src, g.n_expert, tail_tap_bytes, verify, commit, draft, feedback);
++                    if (!resident) return worker.run_spec(xcache, src, g.n_expert, tail_tap_bytes, verify, commit, draft, feedback);
++                    resident_draft = std::make_unique<strata_tunnel::Worker::ResidentDraft>(
++                        strata_tunnel::Worker::ResidentDraft{tail_tap_bytes, verify, commit, draft, feedback});
+                 }
+ #endif
+                 bool image_graph = false, has_image = grid_file != nullptr;
+@@ -13780,7 +13783,28 @@
+                             if (!sp.run_tunnel_chunk(tokens, rows, pos, head ? nullptr : handoff, err))
+                                 throw std::runtime_error(err);
+                         }};
+-                    const auto prepare = [&](const std::string& grid, const char* embeddings) {
++                    std::map<uint32_t, ConvCheckpoint> checkpoints;
++                    const auto save = [&](const std::vector<int32_t>& ids) {
++                        auto& checkpoint = checkpoints[static_cast<uint32_t>(ids.size())];
++                        strata::core::conversation_checkpoint_join(checkpoint.gdn.data());
++                        checkpoint.ids = ids;
++                        if (!strata::core::conversation_checkpoint_save(checkpoint, ss, g, err)) throw std::runtime_error(err);
++                        while (checkpoints.size() > 2) {
++                            strata::core::conversation_checkpoint_join(checkpoints.begin()->second.gdn.data());
++                            checkpoints.erase(checkpoints.begin());
++                        }
++                    };
++                    const auto prepare = [&](const std::string& grid, const char* embeddings, uint32_t resume, bool restore) {
++#if defined(STRATA_HAVE_DFLASH2)
++                        if (dflash && head) df2.reset();
++#endif
++                        strata::core::conversation_checkpoint_join(nullptr);
++                        checkpoints.erase(checkpoints.upper_bound(resume), checkpoints.end());
++                        if (resume) {
++                            if (restore && !strata::core::conversation_checkpoint_restore(checkpoints.at(resume), ss, g, err))
++                                throw std::runtime_error(err);
++                            return;
++                        }
+                         bool upload = has_image || !grid.empty();
+                         has_image = !grid.empty();
+                         if (has_image) {
+@@ -13802,7 +13826,7 @@
+                         strata::core::session_zero(ss, g, nullptr, main_cs);
+                         strata_tunnel::require(cudaDeviceSynchronize() == cudaSuccess, "Cannot reset request state");
+                     };
+-                    return worker.run_resident(xcache, src, g.n_expert, prepare, step, prefill);
++                    return worker.run_resident(xcache, src, g.n_expert, prepare, save, step, prefill, resident_draft.get());
+                 }
+                 return worker.run(xcache, src, g.n_expert, step);
+             } catch (const std::exception& error) {

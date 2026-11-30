@@ -95,6 +95,9 @@
     if (stage.role === 'head') {
       if (Number.isFinite(stage.prompt_tokens)) field(metrics, 'Input / context',
         number(stage.prompt_tokens) + ' / ' + number(stage.context_tokens) + ' tokens');
+      if (stage.phase === 'prefilling' && Number.isFinite(stage.prompt_tokens_processed)) field(metrics, 'Prefill',
+        number(stage.prompt_tokens_processed) + ' / ' + number(stage.prompt_tokens) + ' tokens');
+      if (Number.isFinite(stage.reused)) field(metrics, 'Cached prefix', number(stage.reused) + ' tokens');
       field(metrics, 'Output', number(stage.generated_tokens) + ' / ' + number(stage.requested_tokens) + ' tokens');
       field(metrics, 'Decode', Number.isFinite(stage.decode_tokens_s) ? number(stage.decode_tokens_s, 2) + ' tok/s' : '—');
       if (Number.isFinite(stage.ttft_ms)) field(metrics, 'First token', number(stage.ttft_ms / 1000, 2) + ' s');

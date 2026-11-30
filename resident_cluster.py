@@ -12,6 +12,22 @@ import uuid
 PROJECT = Path(__file__).resolve().parent
 DUAL = runpy.run_path(str(PROJECT / 'run-qwen-dual.py'))
 STAGE = runpy.run_path(str(PROJECT / 'run-qwen-tcp-stage.py'))
+MAX_PREFILL_BATCH = STAGE['MAX_PREFILL_BATCH']
+
+
+def resident_placement(config):
+    wide = config.get('prefill_batch', 0) > 512 or config.get('drafting', 'off') == 'dflash2'
+    defaults = DUAL['WIDE_PREFILL_PLACEMENT'] if wide else DUAL['PLACEMENT']
+    placement = {}
+    for role, (cache, default_experts, gib) in defaults.items():
+        fixed = config.get(f'{role}_experts', default_experts)
+        gib = config.get(f'{role}_ram_gib', gib)
+        if type(fixed) is not int or not 1 <= fixed <= 2600:
+            raise ValueError(f'{role}_experts must be an integer from 1 to 2600')
+        if type(gib) is not int or not 1 <= gib < 2**34:
+            raise ValueError(f'{role}_ram_gib must be a positive integer that fits the worker budget counter')
+        placement[role] = max(cache, fixed) if fixed > default_experts else cache, fixed, gib
+    return placement
 
 
 class Cluster:
@@ -26,6 +42,21 @@ class Cluster:
     def start(self):
         config = self.config
         head, tail = config['head'], config['tail']
+        prefill_batch = config.get('prefill_batch', 0)
+        drafting = config.get('drafting', 'off')
+        if drafting not in ('off', 'dflash2'):
+            raise ValueError('Resident drafting must be off or dflash2')
+        placement = resident_placement(config)
+        draft_common = []
+        draft_head = []
+        if drafting == 'dflash2':
+            model = Path(config['draft_model']).resolve(strict=True)
+            vocab = Path(config['draft_vocab']).resolve(strict=True)
+            confidence = config.get('draft_conf', 0.7)
+            if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+                raise ValueError('draft_conf must be a number between 0 and 1')
+            draft_common = ['--drafter', 'dflash2', '--draft-taps', '5,15,25,35,45', '--draft-conf', str(confidence)]
+            draft_head = ['--draft-model', str(model), '--draft-vocab', str(vocab)]
         DUAL['verify_table'](head['ple_table'])
         connection = DUAL['read_json'](config['connection'])
         runner = DUAL['remote']
@@ -58,10 +89,11 @@ class Cluster:
         remote_dir = self.deploy(connection, assets)
         ip = config.get('bridge_ip', connection['host'])
         common = ['--run-id', self.folder.name, '--ip', ip, '--port', str(port), '--cut', str(DUAL['CUT']),
-                  '--spec-width', '1', '--request-timeout', str(DUAL['TIMEOUT']), '--require-resident-experts']
+                  '--spec-width', '2' if draft_head else '1', '--request-timeout', str(DUAL['TIMEOUT']), '--require-resident-experts',
+                  '--prefill-batch', str(prefill_batch), '--resident', *draft_common]
         tail_args = ['-X', 'utf8', '-u', remote_dir + '/stage.py', 'tail', *common,
                      *DUAL['stage_options'](tail | {'engine': remote_dir + '/strata.exe', 'bridge': remote_dir + '/bridge.exe',
-                                                  'profile': remote_dir + '/profile.bin'}, 'tail'),
+                                                  'profile': remote_dir + '/profile.bin'}, 'tail', placement),
                      '--workload', remote_dir + '/model.json', '--output-dir', 'C:/Strata-Tunnel/resident-runs',
                      '--resident-tail']
         code = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $python=(Get-Command python.exe).Source; "
@@ -73,7 +105,7 @@ class Cluster:
         self.tail = STAGE['Child'](command, self.folder / 'tail-ssh.log', stdin=True, history_limit=80)
         ready = self.tail.expect(r'RESIDENT_READY tail \d+', 360)
         self.tail_pid = int(ready.split()[-1])
-        args = STAGE['parse_options'](['head', *common, *DUAL['stage_options'](head | {'profile': profiles['head'][0]}, 'head'),
+        args = STAGE['parse_options'](['head', *common, *draft_head, *DUAL['stage_options'](head | {'profile': profiles['head'][0]}, 'head', placement),
                                       '--workload', str(boot), '--output-dir', str(DUAL['OUTPUT'])])
         print('Loading the 5070 resident stage...', flush=True)
         self.head = STAGE['ResidentStage'](args)
@@ -115,6 +147,9 @@ class Cluster:
             raise RuntimeError('One of the resident workers is offline')
         try:
             result = self.head.generate(work, emit, grid, embeddings)
+            if result['prefill_batches']:
+                timing = self.tail.expect(rf"RESIDENT_PREFILL {result['request']} \d+", 30)
+                result['tail_prefill_compute_ms'] = int(timing.split()[-1]) / 1000
             self.tail.expect(f"RESIDENT_DONE {result['request']} {result['steps']} {result['bytes']}", 30)
         except BaseException:
             self.failed = True

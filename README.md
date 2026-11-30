@@ -16,6 +16,81 @@ Strata v0.2.22. It has been tested with 1,024 context cells and k8v4 KV.
 Using the bridge with another inference engine requires an adapter for that
 engine's layer boundary, activation layout, and state commit logic.
 
+## Windows CMD 快速开始
+
+这个入口运行 **Qwen3.8-Flash-Next UD-Q4_K_XL v3.1 双机常驻 API**。默认拓扑是主机 31 层、从机 17 层，128K 上下文，KV 格式为 k8v4，显存 KV 窗口为 32,768。支持文本前缀续算和可选的 DFlash2。主、从机都用 Windows x64 和 CUDA，实测组合为 RTX 5070 12 GB 加 RTX 3060 12 GB。可以直接使用 CMD 和配置文件。
+
+### 构建和准备文件
+
+在主机安装 Git、Python 3.11+、VS 2022 C++ Build Tools、CMake、Ninja、CUDA 13 和 Windows OpenSSH 客户端。从机需要 Python 3.11+、匹配的 CUDA runtime DLL、OpenSSH 服务和 SFTP。SSH 连接使用已验证的 ED25519 主机密钥和本机私钥。
+
+```bat
+git clone https://github.com/dongzn2017/Strata-Tunnel.git
+cd Strata-Tunnel
+git clone --branch v0.2.22 https://github.com/Niko1221/Strata.git upstream
+git -C upstream checkout --detach b28ca95e3e6847f2d5e317994f253b66716deeaa
+call build-shm-engine.cmd
+call build-shm-engine.cmd sm86
+python -m pip install -r upstream\terminal\requirements.txt
+mkdir .local
+copy examples\connection.example.json .local\connection.json
+copy examples\tunnel.example.json .local\tunnel.json
+```
+
+如工具链找不到 CUDA，构建前在 CMD 里用 `set "CUDA_PATH=实际 CUDA Toolkit 目录"`。`sm86` 构建的是 RTX 3060 对应的引擎，默认构建是 RTX 5070 对应的 SM120。其他架构需要按对应 compute capability 重编两端引擎。
+
+每台机器准备同一模型版本的四个 **UD-Q4_K_XL** GGUF，放到各自 `MODEL_ROOT\gguf`，并准备同版 **Q8_0 Engram**。Engram 为 `54,400,261,312` 字节。运行下面的准备命令会校验文件 SHA-256、生成原生 pack，并写入引擎要求的本机回执。有同版的完整 pack 时直接复用。模型文件、日志和本机配置由各自机器保存。 [固定模型版本](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/f5d175de2cf7f720d45d6064019a81fcf056e986) · [Q8_0 Engram](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/f5d175de2cf7f720d45d6064019a81fcf056e986/engram)
+
+在两台机器的 CMD 中分别执行，替换示例路径。从机生成 pack 时，同样需要上面固定版本的 `upstream` 和 Python 依赖；也可以先复制已准备好的同版 pack，再执行从机命令生成本机回执。
+
+```bat
+rem 主机
+python prepare-tunnel-assets.py --role head --model-root "D:\Models\Qwen-Q4-v31" --ple-table "D:\Models\engram-Q8_0-v31.gguf"
+rem 从机
+python prepare-tunnel-assets.py --role tail --model-root "C:\Models\Qwen-Q4-v31" --ple-table "C:\Models\engram-Q8_0-v31.gguf"
+```
+
+编辑 `.local\connection.json` 填写从机 IP、SSH 账号、私钥路径和 `known_hosts` 路径。编辑 `.local\tunnel.json` 填好两端模型根目录、Q8_0 Engram 和 CUDA DLL 路径。JSON 里的 Windows 路径可以用 `/`。`head.profile` 使用固定 checkout 的 `upstream/terminal/data/expert-profile.bin`。SSH 账号需要能在从机的 `C:/Strata-Tunnel` 下写入 worker 文件和日志。`bridge_port` 是从机层间通信端口，默认 `55009`，防火墙只需允许主机地址访问。独占直连网线时，可选填 `bridge_ip` 指向从机的直连网口；SSH 仍使用 `connection.json` 里的地址。
+
+启用 DFlash2 时，在主机配置 `draft_model` 和 `draft_vocab`，分别指向匹配 Flash-Next 的 DFlash2 Q4_0 selector pack 和 `draft_vocab.bin`。只跑文本可以省略 `vision`。需要图文请求时，按 [视觉 API](#dual-host-vision-api) 配置 `vision.exe`、`vision.mmproj` 和 `vision.model`，图像编码在主机的 CPU 上执行。
+
+### CMD 启动和参数
+
+在主机启动当前实测档。API 在 `127.0.0.1:8080/v1`。启动时主机会经 SSH 部署并拉起从机 worker，Ctrl+C 可结束服务。
+
+```bat
+run-tunnel.cmd --help
+run-tunnel.cmd --config .local\tunnel.json --port 8080 --prefill-batch 2048 --drafting dflash2
+curl http://127.0.0.1:8080/v1/models
+```
+
+| 参数 | 意义和调法 |
+| --- | --- |
+| `--config FILE` | 双机配置文件。CMD 入口从仓库目录解析相对路径。 |
+| `--port N` | 主机的本地 HTTP API 端口，默认 `8080`。层间 TCP 端口由 `bridge_port` 单独设置。 |
+| `--prefill-batch N` | 文本预填充块大小。`0` 用串行路径，`2–2048` 用分块。块越大，临时显存和单次桥接帧越大。 |
+| `--drafting off\|dflash2` | 文本解码是否启用草稿。`dflash2` 由主机起草、两端验证，图像请求走串行目标路径。 |
+| `--draft-conf N` | DFlash2 提议候选的最低置信度，默认 `0.7`，范围 `0–1`。提高它会减少低置信度提议。 |
+| `--head-experts N`、`--tail-experts N` | 两端固定放到显存的专家数。增大数值会占用更多显存，同时减少专家 RAM 占用。 |
+| `--head-ram-gib N`、`--tail-ram-gib N` | 两端用于专家权重的 RAM 预算，单位 GiB。引擎根据实际可用 RAM 设上限，启动时检查本端所有专家都已驻留。 |
+
+`2048 + DFlash2` 实测档的默认值是主机 **1,280 个显存专家、44 GiB 专家 RAM**，从机 **2,112 个显存专家、22 GiB 专家 RAM**。`512` 及以下且关闭草稿时，默认显存专家数为 1,880 / 2,150。CLI 参数优先于 JSON，同名 JSON 键用下划线，例如 `head_experts`、`tail_ram_gib`、`draft_conf`。31/17 切层和 128K 容量属于这条 API 路径的固定设置；独立的实验 worker 才接受 `--cut`。
+
+1. **先测冷首字**。同一条输入分别跑 `--prefill-batch 512 --drafting off` 和 `--prefill-batch 2048 --drafting off`，对齐专家配置和实际新输入 token 数。2048 初始化报告显存不足时，优先减对应一端的显存专家数，或先用 `1024`。
+2. **检查全驻留**。`Resident expert layout failed` 表示某端仍有专家放不下，或显存专家数未达到设定。用监控同时看显存和 RAM。显存有余、RAM 紧张时适当增加那一端的显存专家；显存紧张时减少显存专家并核对 RAM 余量。跑完请求确认 `Expert file reads` 为 `0 B`。
+3. **再测续算和 DFlash2**。请求重复或追加后，看 `Cached prefix` 和首字。相同 token 的前缀可在两端继续算，切换到不匹配的会话会从头预填充。单独切换 `--drafting` 比较 `Decode`、`Drafts accepted` 和生成结果，在同一输入和输出预算下对照。
+
+### 独立监控
+
+主机用相同的 SSH 配置采集从机状态。监控监听 `8765`，与 HTTP API 端口和层间 TCP 端口各自独立。
+
+```bat
+python monitor.py --name "RTX 5070" --bind 127.0.0.1 --port 8765 --ssh-connection .local\connection.json
+curl http://127.0.0.1:8765/api/cluster
+```
+
+浏览器打开 `http://127.0.0.1:8765/`，可以看两端显存、RAM、Prefill、Cached prefix、First token、Decode、Drafts accepted 和 Expert file reads。另一台管理机访问时，将 `--bind` 改为主机的管理网 IP，并用 `--allow-client` 指定管理机 IP。纯直连场景也可以在两端各起监视器，再用 `--peer` 聚合。 [双端监控示例](#monitor-both-hosts)
+
 ## Build and run the DFlash2 preset
 
 Build with Windows x64, Visual Studio 2022 C++ Build Tools, CUDA 13, Git,
@@ -164,8 +239,9 @@ launcher reads the local installation settings from
 The API loads both Qwen stages at startup and reuses the same processes for
 successive requests. It uses the Q4_K_XL v31 model revision above, a verified
 Q8_0 Engram, 131,072 context cells, the fixed 31/17 split, and greedy
-generation. Each request resets KV, recurrent and Engram history before
-processing the supplied conversation. The v31 BF16 projector encodes images
+generation. A text request can resume the last text conversation at its live
+position or at a saved prompt boundary that matches the new token prefix on
+both stages. A request without a matching boundary starts cold. The v31 BF16 projector encodes images
 on the head host's CPU. The tail receives the position grid and boundary
 activations.
 
@@ -174,8 +250,9 @@ activations.
    on the head. The tail needs Python on its SSH account's PATH, CUDA runtime
    DLLs, and a Windows OpenSSH server with SFTP and a trusted ED25519 host key.
    Allow the layer bridge port on the tail from the head's address.
-2. Prepare the matching model pack, shards and receipt on both hosts. Put the
-   Q8_0 Engram on each host and the v31 vision encoder files on the head.
+2. Prepare the matching model pack, shards and receipt on both hosts. Use
+   `prepare-tunnel-assets.py` as shown in the [CMD quickstart](#windows-cmd-快速开始).
+   Put the Q8_0 Engram on each host.
    The Engram is 54,400,261,312 bytes. Its expected SHA-256 is
    `e3d76a2747c1fe53e3420d1bb7fd9593aafd03035fee4926317db80ad5c5296a`.
    After verifying the size and hash on each host, write a `<table>.verified.json`
@@ -188,8 +265,24 @@ activations.
    The head deploys the tail engine, bridge and profile over SSH. Keep the
    tail's model files in place before starting the API.
 
+For image input, add a `vision` object to the head's configuration. The
+`model` field points to the matching Qwen tokenizer GGUF, for example the
+first shard. Use a compatible released `strata-vision.exe` and the v31
+BF16 projector with SHA-256
+`2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355`.
+
+```json
+"vision": {
+  "exe": "C:/Strata/strata-vision.exe",
+  "mmproj": "D:/Models/Vision/mmproj-BF16.gguf",
+  "model": "D:/Models/Qwen-Q4-v31/gguf/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+  "max_tokens": 300,
+  "threads": 4
+}
+```
+
 ```powershell
-python .\serve-qwen-dual.py --config .\.local\tunnel.json
+.\run-tunnel.cmd --config .\.local\tunnel.json --prefill-batch 2048
 Invoke-RestMethod http://127.0.0.1:8080/v1/models
 ```
 
@@ -198,7 +291,38 @@ including SSE, tool calls, and `image_url` data URLs. The model ID is
 `qwen3.8-flash-next-q4-k-xl-v31-q8-0-dual-vision`. A LAN client such as OMP
 can connect through a LAN relay on the head. Keep the monitor on its own port
 using the command above. In a LocalLlama installation with the companion
-launcher integration, select **LAN 转发 → 双机视觉 API（固定档）** on the head.
+launcher integration, choose **文本预填充** on the **LAN 转发** page, then
+select **双机视觉 API（固定档）** on the head. The panel offers 256 (default),
+512, 2048 and serial. Change the selection before starting the pair.
+
+For experimental pipelined text prefill, set `prefill_batch` in the local
+tunnel config. The launcher offers 256, 512, and 2048 rows. Blocks above 512
+reserve more GPU memory for prefill and move some expert weights to local RAM.
+An omitted key or `0` selects serial prefill. `--prefill-batch` overrides the
+config for the current launch.
+Each stage runs its native prompt kernels on a block, and
+the head computes the next block while the tail consumes the current one.
+
+Set `drafting` to `dflash2` in the local config with the head's `draft_model`
+and `draft_vocab` paths to enable two-position verification for text decode.
+The head loads the drafter and both stages verify the target rows before
+commit. The drafter uses target features from the decode windows. Image
+requests use the serial target path. Use `--drafting off` for a control run.
+The final prompt position and generated tokens use the verifier. Image
+requests use the serial path. The workers clear the session state at each
+request boundary, even while the model stays resident.
+
+One 8,192-input, 32-output text benchmark on the fixed Q4_K_XL pair measured
+347.5 seconds to the first token in serial mode, 98.3 at 64 rows, 38.2 at
+256, and 24.5 at 512. The 256 run matched all 32 serial token IDs in this
+sample. The 512 run matched 29 positions. Both stages recorded zero expert
+file reads during each request.
+
+At 512 rows, separate synthetic retrieval prompts of 33,792 and 109,231
+tokens reached the first token in 97.0 and 319.4 seconds. Each recovered all
+three requested values from different parts of its input. Both requests ran
+beyond the 32,768-cell GPU KV window and recorded zero expert file reads.
+These timings exclude process startup and model loading.
 
 ### Repository contents
 
@@ -498,6 +622,8 @@ this is 51,216 bytes. Two rows already exceed a 64 KiB message. The benchmark
 also measures 8,192 bytes and 102,432 bytes; its 128 KiB slot is a benchmark
 limit, not a proposed limit on prompt chunks or verification windows.
 
-Longer prompts still need a batched prefill path across workers. The TCP
-bridge uses one-row activation frames for serial generation and window frames
-up to 1 MiB for speculative decode.
+The TCP bridge uses one-row activation frames for serial generation,
+verification windows for speculative decode, and residual blocks for the
+resident text prefill path. A 512-position prefill block carries each input
+token ID alongside its residual row. Both endpoints check the block's
+position and acknowledge its committed length before serial generation resumes.

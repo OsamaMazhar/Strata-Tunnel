@@ -14,6 +14,8 @@ import time
 
 
 ROW_BYTES = 51216
+PREFILL_ROW_BYTES = 40964
+MAX_PREFILL_BATCH = 2048
 DEFAULT_CUT = 24
 LAYERS = 48
 EXPERTS_PER_LAYER = 512
@@ -154,7 +156,7 @@ def worker_args(options, reference):
         '--resident-budget-gib': str(options.resident_gib),
         '--expert-cache': str(options.expert_slots),
         '--pool-workers': '2',
-        '--prefill': '64',
+        '--prefill': str(options.prefill_batch or 64),
     }
     args = reference['common_args'][:]
     if options.spec_width > 1:
@@ -171,6 +173,14 @@ def worker_args(options, reference):
         if not path.is_file():
             raise RuntimeError(f'Missing worker input: {path}')
     return args
+
+
+def configure_dflash(options, args, env):
+    env['STRATA_TUNNEL_DRAFT_TAPS'] = options.draft_taps
+    if options.role == 'head':
+        args.extend(['--draft', 'dflash2', '--draft-model', str(options.draft_model),
+                     '--mtp-draft-vocab', str(options.draft_vocab), '--draft-fallback', 'none',
+                     '--draft-cap', str(options.spec_width), '--draft-conf', str(options.draft_conf)])
 
 
 class ResidentStage:
@@ -196,6 +206,10 @@ class ResidentStage:
             env.update(STRATA_TUNNEL_RUN=options.run_id, STRATA_TUNNEL_ROLE=self.role, STRATA_TUNNEL_CUT=str(options.cut),
                        STRATA_TUNNEL_RESIDENT='1', STRATA_TUNNEL_CACHE_SCOPE='stage', STRATA_TUNNEL_MEMORY_SCOPE='stage',
                        STRATA_TUNNEL_FIXED_GPU_EXPERTS=str(options.fixed_gpu_experts), CUDA_VISIBLE_DEVICES='0')
+            if options.prefill_batch:
+                env['STRATA_TUNNEL_PREFILL_ROWS'] = str(options.prefill_batch)
+            if options.spec_width > 1:
+                configure_dflash(options, args, env)
             env['PATH'] = str(options.runtime_dir) + os.pathsep + env['PATH']
             operation = 'tcp-connect-resident' if self.role == 'head' else 'tcp-listen-resident'
             self.bridge = Child([str(options.bridge), operation, options.run_id, str(options.port), options.ip],
@@ -217,15 +231,26 @@ class ResidentStage:
     def alive(self):
         return self.worker and self.bridge and self.worker.process.poll() is None and self.bridge.process.poll() is None
 
-    def complete(self, line, read_bytes):
+    def complete(self, line, read_bytes, prefill, reused, spec):
         expected = rf'SHM_DONE {self.role} {self.pid} {self.begin} {self.end} {self.end-self.begin} (\d+) (\d+)'
         match = re.fullmatch(expected, line)
         if not match:
             raise RuntimeError(f'Unexpected worker completion: {line}')
         steps, sent = map(int, match.groups())
-        if read_bytes != [0] * steps or sent != steps * ROW_BYTES:
+        frames, rows, prefill_bytes = prefill
+        windows, offered, accepted, window_bytes, feedback_bytes = spec
+        verified = windows + accepted
+        width = self.options.prefill_batch
+        if (not 0 <= reused < steps or not 0 <= rows < steps - reused or (rows and not width) or
+                (rows and frames != (rows + width - 1) // width) or
+                prefill_bytes != rows * PREFILL_ROW_BYTES or
+                not 0 <= accepted <= offered or verified > steps - reused - rows or
+                read_bytes != [0] * (steps - reused) or
+                sent != (steps - reused - rows - verified) * ROW_BYTES + prefill_bytes + window_bytes):
             raise RuntimeError('Resident request had expert SSD reads or an invalid hand-off count')
         self.bridge.expect(f'BRIDGED {steps} {sent}', 15, self.worker)
+        if feedback_bytes:
+            self.bridge.expect(f'BRIDGE_FEEDBACK {feedback_bytes}', 15, self.worker)
         self.requests += 1
         return steps, sent
 
@@ -238,10 +263,17 @@ class ResidentStage:
         fields = (str(grid) if grid else '', str(embeddings) if embeddings else '')
         if any(re.search(r'[\r\n\t]', field) for field in fields):
             raise ValueError('An embedding path contains an invalid control character')
-        self.status.update('prefilling', prompt_tokens=len(prompt), requested_tokens=count, generated_tokens=0)
+        batched = self.options.prefill_batch and not grid
+        self.status.update('prefilling', prompt_tokens=len(prompt), prompt_tokens_processed=0 if batched else None,
+                           requested_tokens=count, generated_tokens=0, reused=0, drafts_proposed=0, drafts_accepted=0,
+                           ttft_ms=None, decode_tokens_s=None)
         self.worker.process.stdin.write('\t'.join((*fields, f'GEN {count} temperature=0 {control}' + ','.join(map(str, prompt)))) + '\n')
         self.worker.process.stdin.flush()
         received, outcome, reads = [], None, []
+        prefill = (0, 0, 0)
+        reused = 0
+        spec = (0, 0, 0, 0, 0)
+        prefill_compute_us = 0
         started = time.perf_counter()
         deadline = started + self.options.request_timeout
         while True:
@@ -250,27 +282,48 @@ class ResidentStage:
                 received.append(at)
                 span = at - received[0]
                 self.status.update('decoding' if len(received) == 1 else None, generated_tokens=len(received),
-                                   ttft_ms=(received[0]-started)*1000, decode_tokens_s=(len(received)-1)/span if span else None)
+                                   prompt_tokens_processed=len(prompt), ttft_ms=(received[0]-started)*1000,
+                                   decode_tokens_s=(len(received)-1)/span if span else None)
                 emit(int(line[2:]))
+            elif line.startswith('SHM_PREFILL_PROGRESS '):
+                self.status.update(prompt_tokens_processed=int(line.split()[1]))
+            elif line.startswith('SHM_REUSED '):
+                reused = int(line.split()[1])
+                self.status.update(reused=reused, prompt_tokens_processed=reused if batched else None)
+            elif line.startswith('SHM_SPEC '):
+                spec = tuple(map(int, line.split()[1:]))
+            elif line.startswith('SHM_PREFILL_DONE '):
+                prefill = tuple(map(int, line.split()[1:]))
+            elif line.startswith('SHM_PREFILL_COMPUTE_US '):
+                prefill_compute_us = int(line.split()[1])
             elif line.startswith('SHM_GENERATION '):
                 outcome = line.split()[1:]
             elif line.startswith('SHM_FILE_BYTES '):
                 reads = list(map(int, line.split()[1:]))
             elif line.startswith('SHM_DONE '):
-                steps, sent = self.complete(line, reads)
+                steps, sent = self.complete(line, reads, prefill, reused, spec)
                 break
+        if not 0 <= reused < len(prompt) or prefill[1] != (len(prompt) - reused - 1 if batched else 0):
+            raise RuntimeError('The resident stages did not batch the expected prompt positions')
         if not outcome or int(outcome[0]) != len(received) or steps != len(prompt) + len(received) - 1:
             raise RuntimeError('Resident head completion did not match the request')
         ttft = (received[0] - started) * 1000
         decode = (received[-1] - received[0]) * 1000
         self.status.update('ready', generated_tokens=len(received), expert_file_bytes=0, forward_payload_bytes=sent,
-                           requests_served=self.requests)
+                           drafts_proposed=spec[1], drafts_accepted=spec[2], requests_served=self.requests)
         return {'steps': steps, 'bytes': sent, 'request': self.requests, 'generated': len(received),
-                'prompt_tokens': len(prompt), 'prompt_ms': ttft, 'decode_ms': decode, 'reused': 0,
+                'prompt_tokens': len(prompt), 'prompt_ms': ttft, 'decode_ms': decode, 'reused': reused,
+                'draft_windows': spec[0], 'draft_offered': spec[1], 'draft_accepted': spec[2],
+                'prefill_batches': prefill[0], 'prefill_positions': prefill[1],
+                'head_prefill_compute_ms': prefill_compute_us / 1000,
                 'finish': 'stop' if outcome[3] == 'eos' else 'length'}
 
     def follow(self, stop):
         reads = []
+        prefill = (0, 0, 0)
+        prefill_compute_us = 0
+        reused = 0
+        spec = (0, 0, 0, 0, 0)
         while not stop.is_set():
             try:
                 _, line = self.worker.events.get(timeout=0.5)
@@ -288,12 +341,27 @@ class ResidentStage:
                 self.bridge.wait(5)
                 return
             if line == 'SHM_REQUEST':
+                prefill = (0, 0, 0)
+                prefill_compute_us = 0
+                reused = 0
+                spec = (0, 0, 0, 0, 0)
                 self.status.update('running')
+            elif line.startswith('SHM_REUSED '):
+                reused = int(line.split()[1])
+                self.status.update(reused=reused)
+            elif line.startswith('SHM_SPEC '):
+                spec = tuple(map(int, line.split()[1:]))
+            elif line.startswith('SHM_PREFILL_DONE '):
+                prefill = tuple(map(int, line.split()[1:]))
+            elif line.startswith('SHM_PREFILL_COMPUTE_US '):
+                prefill_compute_us = int(line.split()[1])
             elif line.startswith('SHM_FILE_BYTES '):
                 reads = list(map(int, line.split()[1:]))
             elif line.startswith('SHM_DONE '):
-                steps, sent = self.complete(line, reads)
+                steps, sent = self.complete(line, reads, prefill, reused, spec)
                 self.status.update('ready', expert_file_bytes=0, forward_payload_bytes=sent, requests_served=self.requests)
+                if prefill[0]:
+                    print(f'RESIDENT_PREFILL {self.requests} {prefill_compute_us}', flush=True)
                 print(f'RESIDENT_DONE {self.requests} {steps} {sent}', flush=True)
 
     def close(self, phase='stopped'):
@@ -385,11 +453,7 @@ def run_stage(options):
             env['STRATA_TUNNEL_VISION_EMBEDDINGS'] = str(options.vision_embeddings)
     if options.spec_width > 1:
         if options.drafter == 'dflash2':
-            env['STRATA_TUNNEL_DRAFT_TAPS'] = options.draft_taps
-            if head:
-                args.extend(['--draft', 'dflash2', '--draft-model', str(options.draft_model),
-                             '--mtp-draft-vocab', str(options.draft_vocab), '--draft-fallback', 'none',
-                             '--draft-cap', str(options.spec_width), '--draft-conf', str(options.draft_conf)])
+            configure_dflash(options, args, env)
         else:
             env['STRATA_TUNNEL_DRAFT_MTP'] = '1'
             if head:
@@ -573,6 +637,7 @@ def parse_options(argv=None):
     parser.add_argument('--vision-embeddings', type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument('--stream-tokens', action='store_true')
     parser.add_argument('--resident-tail', action='store_true', help='keep the tail resident for an attached head')
+    parser.add_argument('--prefill-batch', type=int, default=0, help='experimental resident text prompt batch size')
     request = parser.add_mutually_exclusive_group()
     request.add_argument('--reference', type=lambda value: Path(value).resolve(strict=True))
     request.add_argument('--workload', type=lambda value: Path(value).resolve(strict=True),
@@ -581,7 +646,9 @@ def parse_options(argv=None):
     parser.add_argument('--output-dir', type=Path, default=PROJECT / 'artifacts/qwen-tcp-relay')
     parser.add_argument('--monitor-state-dir', type=Path,
                         default=Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'StrataTunnel/monitor')
+    parser.add_argument('--resident', action='store_true', help='enable the resident service worker protocol')
     options = parser.parse_args(argv)
+    options.resident = options.resident or options.resident_tail
     if options.ple_table is not None and not options.ple_table.is_file():
         parser.error('--ple-table must be a GGUF file')
     preset = options.preset == 'iq3-dflash2'
@@ -599,10 +666,13 @@ def parse_options(argv=None):
             options.draft_taps = options.draft_taps or '5,15,25,35,45'
     if not options.workload and (options.reference is None or not options.reference.is_file()):
         parser.error('Use --reference FILE or the bundled reference in --preset iq3-dflash2')
-    if options.workload and (not options.workload.is_file() or options.spec_width != 1):
-        parser.error('--workload requires a file and serial verification (--spec-width 1)')
+    if options.workload and (not options.workload.is_file() or
+                             (options.spec_width != 1 and not (options.resident and options.drafter == 'dflash2'))):
+        parser.error('--workload requires serial verification or resident DFlash2')
     if options.resident_tail and (options.role != 'tail' or not options.workload or not options.fixed_gpu_experts or options.vision_grid):
         parser.error('--resident-tail requires a fixed tail and boot workload')
+    if options.prefill_batch and (not 2 <= options.prefill_batch <= MAX_PREFILL_BATCH or not options.workload or not options.fixed_gpu_experts):
+        parser.error(f'--prefill-batch requires the fixed resident profile and a size of 2–{MAX_PREFILL_BATCH}')
     if options.vision_grid:
         if not options.workload or not options.vision_grid.is_file() or (options.role == 'head') != bool(options.vision_embeddings):
             parser.error('Tunnel vision needs a serial workload and a grid on both stages, with embeddings only on the head')

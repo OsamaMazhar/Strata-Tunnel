@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from resident_cluster import Cluster
+from resident_cluster import Cluster, MAX_PREFILL_BATCH, resident_placement
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -62,13 +62,21 @@ class DualEngine:
     batch = 0
     reused = 0
 
-    def __init__(self, cluster, eos, hold_key):
+    def __init__(self, cluster, eos, hold_key, vision_enabled):
         self.cluster, self.eos, self.hold_key = cluster, eos, hold_key
-        self.info = {'version': 'strata-tunnel-resident', 'images': 1, 'hold': 'hold',
+        self.info = {'version': 'strata-tunnel-resident', 'images': int(vision_enabled), 'hold': 'hold',
                      'head_pid': cluster.head.pid, 'tail_pid': cluster.tail_pid, 'requests_served': 0}
 
     def alive(self):
         return self.cluster.alive()
+
+    @property
+    def progress(self):
+        stage = self.cluster.head.status.data
+        processed = stage.get('prompt_tokens_processed')
+        if stage.get('phase') == 'prefilling' and processed is not None:
+            return processed, stage['prompt_tokens']
+        return None
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         from serve.server import EngineDied
@@ -92,6 +100,7 @@ class DualEngine:
         def request():
             try:
                 self.last = self.cluster.generate(work, items.put, grid, embeddings)
+                self.reused = self.last['reused']
                 self.info['requests_served'] = self.last['request']
             except Exception as error:
                 print(f'Dual request {self.cluster.folder.name} failed: {error}', flush=True)
@@ -124,23 +133,43 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--port', type=int, default=8080, help='loopback upstream port for the existing LAN bridge')
+    parser.add_argument('--prefill-batch', type=int, help='text prefill rows per batch (0 for serial), overriding the config')
+    parser.add_argument('--drafting', choices=('off', 'dflash2'), help='override the resident text draft mode')
+    parser.add_argument('--draft-conf', type=float, help='minimum cumulative DFlash2 confidence (default 0.7)')
+    for role in ('head', 'tail'):
+        parser.add_argument(f'--{role}-experts', type=int, help=f'fixed number of {role} GPU experts')
+        parser.add_argument(f'--{role}-ram-gib', type=int, help=f'RAM budget in GiB for the {role} experts')
     args = parser.parse_args()
     config = DUAL['read_json'](args.config)
+    prefill_batch = config.get('prefill_batch', 0) if args.prefill_batch is None else args.prefill_batch
+    if type(prefill_batch) is not int or not (prefill_batch == 0 or 2 <= prefill_batch <= MAX_PREFILL_BATCH):
+        parser.error(f'--prefill-batch must be 0 (serial) or between 2 and {MAX_PREFILL_BATCH}')
+    config['prefill_batch'] = prefill_batch
+    for key in ('drafting', 'draft_conf', 'head_experts', 'tail_experts', 'head_ram_gib', 'tail_ram_gib'):
+        value = getattr(args, key)
+        if value is not None:
+            config[key] = value
+    drafting = config.get('drafting', 'off')
+    try:
+        placement = resident_placement(config)
+    except ValueError as error:
+        parser.error(str(error))
     head = config['head']
     DUAL['verify_table'](head['ple_table'])
     tokenizer, vocab, template = DUAL['load_tokenizer'](head['model_root'])
     from serve.server import HOLD_KEY, Service, Vision, serve
 
-    settings = config['vision']
-    mmproj = Path(settings['mmproj'])
-    with mmproj.open('rb') as stream:
-        if mmproj.stat().st_size != PROJECTOR_BYTES or hashlib.file_digest(stream, 'sha256').hexdigest() != PROJECTOR_SHA256:
-            raise RuntimeError('The vision projector does not match Qwen v31')
-    if not Path(settings['exe']).is_file() or not Path(settings['model']).is_file():
-        raise RuntimeError('The 5070 is missing the image encoder or tokenizer GGUF')
-    env = os.environ.copy()
-    env['PATH'] = head['runtime_dir'] + os.pathsep + env['PATH']
-    vision = Vision(settings | {'gpu': False, 'elastic': True}, env=env, lazy=True)
+    vision = None
+    if (settings := config.get('vision')) is not None:
+        mmproj = Path(settings['mmproj'])
+        with mmproj.open('rb') as stream:
+            if mmproj.stat().st_size != PROJECTOR_BYTES or hashlib.file_digest(stream, 'sha256').hexdigest() != PROJECTOR_SHA256:
+                raise RuntimeError('The vision projector does not match Qwen v31')
+        if not Path(settings['exe']).is_file() or not Path(settings['model']).is_file():
+            raise RuntimeError('The 5070 is missing the image encoder or tokenizer GGUF')
+        env = os.environ.copy()
+        env['PATH'] = head['runtime_dir'] + os.pathsep + env['PATH']
+        vision = Vision(settings | {'gpu': False, 'elastic': True}, env=env, lazy=True)
     cluster = Cluster(config)
     state_path = args.config.with_name('tunnel-service.json')
     marker = args.config.with_name(f'tunnel-stop-{cluster.folder.name}')
@@ -149,7 +178,8 @@ def main():
     def state(phase, **data):
         temporary = state_path.with_name(f'{state_path.name}.{os.getpid()}.tmp')
         DUAL['write_json'](temporary, {'state': phase, 'pid': os.getpid(), 'run_id': cluster.folder.name,
-                                      'log_dir': str(cluster.folder), **data})
+                                      'log_dir': str(cluster.folder), 'prefill_batch': prefill_batch,
+                                      'drafting': drafting, **data})
         temporary.replace(state_path)
 
     with (OUTPUT / '.dual-q8.lock').open('a+b') as lock:
@@ -157,12 +187,17 @@ def main():
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as error:
-            vision.shutdown()
+            if vision:
+                vision.shutdown()
             raise RuntimeError('The fixed dual-machine profile is already in use') from error
         try:
             state('loading')
+            print(f'Text prefill batch: {prefill_batch or "serial"}', flush=True)
+            print(f'Text drafting: {drafting}', flush=True)
+            for role, (_, fixed, gib) in placement.items():
+                print(f'{role}: {fixed} GPU experts, {gib} GiB expert RAM budget', flush=True)
             cluster.start()
-            engine = DualEngine(cluster, {vocab['<|im_end|>'], vocab['<|endoftext|>']}, HOLD_KEY)
+            engine = DualEngine(cluster, {vocab['<|im_end|>'], vocab['<|endoftext|>']}, HOLD_KEY, vision is not None)
             service = Service(engine, tokenizer, template, MODEL_ID, vision, sampling_defaults={'temperature': 0})
             service.shared = {'max_tokens': DEFAULT_OUTPUT, 'temperature': 0}
             service.offline = True
@@ -191,7 +226,8 @@ def main():
                 httpd.shutdown()
                 httpd.server_close()
             cluster.close()
-            vision.shutdown()
+            if vision:
+                vision.shutdown()
             marker.unlink(missing_ok=True)
             if failure:
                 state('failed', error=failure)

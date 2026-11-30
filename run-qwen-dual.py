@@ -29,6 +29,8 @@ CONTEXT = 131_072
 TIMEOUT = 3600
 CUT = 31
 PLACEMENT = {'head': (1500, 1880, 44), 'tail': (1700, 2150, 22)}
+# Reserve head VRAM for large prompt blocks. The tail needs a larger VRAM share to fit its experts in available RAM.
+WIDE_PREFILL_PLACEMENT = {'head': (1500, 1280, 44), 'tail': (1700, 2112, 22)}
 
 
 def read_json(path):
@@ -168,8 +170,8 @@ def stage_profiles(source, folder):
     return profiles
 
 
-def stage_options(stage, role):
-    budget_slots, fixed_count, ram_gib = PLACEMENT[role]
+def stage_options(stage, role, placement=PLACEMENT):
+    budget_slots, fixed_count, ram_gib = placement[role]
     args = ['--resident-gib', str(ram_gib), '--expert-slots', str(budget_slots),
             '--fixed-gpu-experts', str(fixed_count)]
     for item in ('engine', 'bridge', 'model_root', 'runtime_dir', 'profile', 'ple_table'):

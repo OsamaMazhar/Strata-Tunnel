@@ -3,9 +3,11 @@
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -37,6 +39,12 @@ inline std::vector<int> draft_taps(int layers) {
 }
 
 struct LayerSpan { int begin, end; };
+struct PrefillBatch {
+    uint32_t capacity = 0, residual_floats = 0;
+    std::function<void(const int64_t*, uint32_t, uint32_t, float*)> run;
+    size_t floats(uint32_t rows) const { return size_t(rows) * (1 + residual_floats); }
+    size_t bytes(uint32_t rows) const { return floats(rows) * sizeof(float); }
+};
 inline LayerSpan owned_layers(const char* role, int layers) {
     const uint32_t cut = number(setting("STRATA_TUNNEL_CUT"));
     const bool head = std::strcmp(role, "head") == 0;
@@ -121,6 +129,48 @@ class Worker {
     bool outside_ = false;
     float *host_ = nullptr, *device_ = nullptr;
     uint32_t steps_ = 0;
+    uint32_t prefill_rows_ = 0, prefill_frames_ = 0;
+    uint64_t prefill_bytes_ = 0;
+    uint64_t prefill_compute_us_ = 0;
+    uint32_t resident_reused_ = 0, resident_verified_ = 0;
+    uint64_t resident_window_bytes_ = 0;
+    std::vector<int32_t> live_;
+    std::vector<uint32_t> checkpoints_;
+
+    uint32_t reusable(const std::vector<int32_t>& prompt) const {
+        const auto end = std::mismatch(live_.begin(), live_.end(), prompt.begin(), prompt.end() - 1).first;
+        const auto matched = static_cast<uint32_t>(end - live_.begin());
+        if (matched == live_.size()) return matched;
+        for (auto p = checkpoints_.rbegin(); p != checkpoints_.rend(); ++p)
+            if (*p <= matched) return *p;
+        return 0;
+    }
+
+    template<class Save> void save_checkpoint(Save& save) {
+        require(steps_ > 0 && steps_ == live_.size(), "Invalid checkpoint boundary");
+        save(live_);
+        if (checkpoints_.empty() || checkpoints_.back() != steps_) checkpoints_.push_back(steps_);
+        if (checkpoints_.size() > 2) checkpoints_.erase(checkpoints_.begin());
+    }
+
+    template<class Prepare> void begin_resident(Prepare& prepare, const std::string& grid,
+                                                 const char* embeddings, uint32_t resume) {
+        const bool restore = resume != 0 && resume != live_.size();
+        require(resume == 0 || (grid.empty() && (resume == live_.size() ||
+                    std::find(checkpoints_.begin(), checkpoints_.end(), resume) != checkpoints_.end())),
+                "The two workers disagree about the cached prefix");
+        prepare(grid, embeddings, resume, restore);
+        live_.resize(resume);
+        while (!checkpoints_.empty() && checkpoints_.back() > resume) checkpoints_.pop_back();
+        steps_ = resident_reused_ = resume;
+    }
+
+    void record_prefill(uint32_t rows, uint32_t bytes) {
+        steps_ += rows;
+        prefill_rows_ += rows;
+        prefill_bytes_ += bytes;
+        ++prefill_frames_;
+    }
 
     void verify_layers() const {
         require(!outside_ && std::count(seen_.begin(), seen_.end(), uint8_t{1}) == end() - begin(), "Expert callbacks did not cover exactly this worker's layers");
@@ -214,15 +264,36 @@ class Worker {
             std::printf("SHM_GENERATION %u %u %u %s\n", generated, thought, unsigned(forced), eos ? "eos" : "length");
         finish_head();
     }
-    template<class Step> void follow(Step& step) {
+    template<class Step> void follow(Step& step, const PrefillBatch* prefill = nullptr) {
+        std::vector<float> payload;
+        if (prefill) payload.resize(std::max<size_t>(prefill->floats(prefill->capacity), bytes_ / sizeof(float)));
+        float* incoming = prefill ? payload.data() : host_;
+        const size_t room = prefill ? payload.size() * sizeof(float) : bytes_;
         for (;;) {
-            const auto request = rx_.receive(host_, bytes_, steps_ == 0 ? startup_timeout : frame_timeout);
+            const auto request = rx_.receive(incoming, room, steps_ == 0 ? startup_timeout : frame_timeout);
             require(request.cut == cut_ && request.position == steps_, "Received a different layer boundary or a noncontiguous position");
             if (request.kind == Kind::finish) {
                 finish_tail();
                 break;
             }
+            if (request.kind == Kind::prefill) {
+                const auto rows = static_cast<uint32_t>(request.input);
+                require(prefill && rows <= prefill->capacity && rows < context_ - steps_ &&
+                        request.bytes == prefill->bytes(rows), "Invalid batched prompt transfer");
+                int64_t tokens[max_prefill];
+                for (uint32_t i = 0; i < rows; ++i) {
+                    int32_t token;
+                    std::memcpy(&token, payload.data() + i, sizeof(token));
+                    require(valid_id(token), "Invalid token in batched prompt transfer");
+                    tokens[i] = token;
+                }
+                prefill->run(tokens, rows, steps_, payload.data() + rows);
+                tx_.send(frame(Kind::prefilled, cut_, steps_, rows, 0), nullptr);
+                record_prefill(rows, request.bytes);
+                continue;
+            }
             require(request.kind == Kind::activation && request.bytes == bytes_ && steps_ < context_ && static_cast<uint32_t>(request.input) < vocab_, "Wrong activation size, token or context");
+            if (prefill) std::memcpy(host_, incoming, bytes_);
             const int32_t picked = step(request.input, steps_);
             require(picked >= 0 && static_cast<uint32_t>(picked) < vocab_, "Invalid argmax in the tail stage");
             tx_.send(frame(Kind::token, cut_, steps_, request.input, sizeof(picked)), &picked);
@@ -376,11 +447,16 @@ public:
     }
     void report(const std::vector<uint64_t>& read_bytes) const {
         const char* role = head_ ? "head" : "tail";
+        if (prefill_frames_ > 0) {
+            std::printf("SHM_PREFILL_DONE %u %u %llu\n", prefill_frames_, prefill_rows_, static_cast<unsigned long long>(prefill_bytes_));
+            std::printf("SHM_PREFILL_COMPUTE_US %llu\n", static_cast<unsigned long long>(prefill_compute_us_));
+        }
         std::printf("SHM_FILE_BYTES");
         for (const uint64_t bytes : read_bytes) std::printf(" %llu", static_cast<unsigned long long>(bytes));
         std::printf("\n");
         std::printf("SHM_DONE %s %lu %u %u %u %u %llu\n", role, GetCurrentProcessId(), begin(), end(),
-                    static_cast<unsigned>(std::count(seen_.begin(), seen_.end(), uint8_t{1})), steps_, static_cast<unsigned long long>(steps_) * bytes_);
+                    static_cast<unsigned>(std::count(seen_.begin(), seen_.end(), uint8_t{1})), steps_,
+                    static_cast<unsigned long long>(steps_ - resident_reused_ - prefill_rows_ - resident_verified_) * bytes_ + prefill_bytes_ + resident_window_bytes_);
         std::fflush(stdout);
     }
     template<class Cache, class Source, class Session> int run_session(const Cache& cache, const Source& source, int64_t experts, Session session) {
@@ -391,23 +467,53 @@ public:
         report(read_bytes);
         return 0;
     }
-    template<class Cache, class Source, class Prepare, class Step>
-    int run_resident(const Cache& cache, const Source& source, int64_t experts, Prepare prepare, Step step) {
+    struct ResidentDraft {
+        size_t feedback_bytes;
+        std::function<void(const int32_t*, int, uint32_t, int32_t*)> verify;
+        std::function<void(int)> commit;
+        std::function<void(const Window&, int, uint32_t, const void*, Verdict&)> draft;
+        std::function<void(void*, int)> feedback;
+    };
+
+    template<class Cache, class Source, class Prepare, class Save, class Step>
+    int run_resident(const Cache& cache, const Source& source, int64_t experts, Prepare prepare, Save save,
+                     Step step, const PrefillBatch& prefill, const ResidentDraft* drafter = nullptr) {
         announce(cache, source, experts);
         std::vector<uint64_t> read_bytes;
         read_bytes.reserve(context_);
         const auto measured = [&](int32_t input, uint32_t position) {
-            const uint64_t before = source.file_read_bytes();
+            const auto before = source.file_read_bytes();
             const int32_t picked = step(input, position);
             read_bytes.push_back(source.file_read_bytes() - before);
             return picked;
         };
+        require(prefill.capacity <= max_prefill && prefill.bytes(prefill.capacity) <= capacity,
+                "Invalid tunnel prompt batch size");
+        const auto prefill_chunk = [&](const int64_t* tokens, uint32_t rows, uint32_t pos, float* residual) {
+            const auto before = source.file_read_bytes();
+            const auto started = std::chrono::steady_clock::now();
+            prefill.run(tokens, rows, pos, residual);
+            prefill_compute_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            read_bytes.resize(read_bytes.size() + rows, 0);
+            read_bytes.back() = source.file_read_bytes() - before;
+        };
+        const auto window_capacity = drafter ? payload_bytes(sizeof(Window), width_, bytes_) : bytes_;
+        std::vector<uint8_t> window_buf(window_capacity);
+        std::vector<uint8_t> reply(drafter ? payload_bytes(sizeof(Verdict), width_, drafter->feedback_bytes) : 0);
+        std::vector<float> handoff(head_ ? prefill.floats(prefill.capacity) : 0);
+        std::vector<float> tail_buffer(head_ ? 0 : std::max(prefill.floats(prefill.capacity),
+                                                          (window_buf.size() + sizeof(float) - 1) / sizeof(float)));
         constexpr size_t max_grid = 12 + 64 * 12;
         for (;;) {
-            steps_ = 0;
+            steps_ = resident_reused_ = resident_verified_ = 0;
+            prefill_frames_ = prefill_rows_ = 0;
+            prefill_bytes_ = prefill_compute_us_ = resident_window_bytes_ = 0;
             outside_ = false;
             std::fill(seen_.begin(), seen_.end(), 0);
             read_bytes.clear();
+            SpecStats stats;
+            bool text = false;
             if (head_) {
                 std::string command;
                 if (!std::getline(std::cin, command) || command == "QUIT") {
@@ -432,12 +538,130 @@ public:
                     require(size > 0 && size <= max_grid && file.eof(), "Invalid resident vision grid file");
                     grid.assign(raw, static_cast<size_t>(size));
                 }
-                prepare(grid, embeddings.empty() ? nullptr : embeddings.c_str());
-                const auto begin = frame(Kind::begin, cut_, 0, -1, static_cast<uint32_t>(grid.size()));
+                StopPolicy policy;
+                uint32_t limit = 0;
+                const auto prompt = read_prompt(limit, &policy, &generation);
+                text = grid.empty();
+                begin_resident(prepare, grid, embeddings.empty() ? nullptr : embeddings.c_str(), text ? reusable(prompt) : 0);
+                const auto begin = frame(Kind::begin, cut_, steps_, -1, static_cast<uint32_t>(grid.size()));
                 tx_.send(begin, grid.data());
                 check_reply(begin, rx_.receive(nullptr, 0));
-                std::puts("SHM_REQUEST"); std::fflush(stdout);
-                lead(measured, &generation);
+                std::printf("SHM_REQUEST\nSHM_REUSED %u\n", resident_reused_);
+                std::fflush(stdout);
+                if (text && prefill.capacity) {
+                    int64_t tokens[max_prefill];
+                    Header pending{};
+                    const auto acknowledge = [&] {
+                        check_reply(pending, rx_.receive(nullptr, 0));
+                        const auto rows = static_cast<uint32_t>(pending.input);
+                        live_.insert(live_.end(), prompt.begin() + steps_, prompt.begin() + steps_ + rows);
+                        record_prefill(rows, pending.bytes);
+                        pending = {};
+                        std::printf("SHM_PREFILL_PROGRESS %u\n", steps_);
+                        std::fflush(stdout);
+                    };
+                    for (uint32_t pos = steps_; pos + 1 < prompt.size();) {
+                        const auto rows = static_cast<uint32_t>(std::min<size_t>(prefill.capacity, prompt.size() - 1 - pos));
+                        std::memcpy(handoff.data(), prompt.data() + pos, rows * sizeof(int32_t));
+                        std::copy_n(prompt.data() + pos, rows, tokens);
+                        prefill_chunk(tokens, rows, pos, handoff.data() + rows);
+                        if (pending.bytes) acknowledge();
+                        pending = frame(Kind::prefill, cut_, pos, rows, static_cast<uint32_t>(prefill.bytes(rows)));
+                        tx_.send(pending, handoff.data());
+                        pos += rows;
+                        if (prompt.size() - 1 - pos <= prefill.capacity) {
+                            acknowledge();
+                            save_checkpoint(save);
+                            const auto mark = frame(Kind::checkpoint, cut_, steps_, -1, 0);
+                            tx_.send(mark, nullptr);
+                            check_reply(mark, rx_.receive(nullptr, 0));
+                        }
+                    }
+                    if (pending.bytes) acknowledge();
+                }
+                uint32_t generated = 0, thought = 0;
+                bool thinking = policy.budget != 0, forced = false, eos = false;
+                const auto is_eos = [&](int32_t id) {
+                    return std::find(policy.eos.begin(), policy.eos.end(), id) != policy.eos.end();
+                };
+                int32_t picked = -1;
+                Verdict prior{};
+                while (generated < limit && !eos) {
+                    const int32_t input = steps_ < prompt.size() ? prompt[steps_] : picked;
+                    if (text && drafter && steps_ + 1 >= prompt.size()) {
+                        Window window{};
+                        window.remaining = limit - generated;
+                        window.tokens[0] = input;
+                        const auto safe = thinking ? std::max(1u, policy.budget - thought) : window.remaining;
+                        uint32_t rows = std::min({1 + prior.proposals, window.remaining, width_, safe});
+                        for (uint32_t i = 1; i < rows; ++i) {
+                            if (is_eos(prior.drafts[i - 1])) { rows = i; break; }
+                            window.tokens[i] = prior.drafts[i - 1];
+                        }
+                        const auto req = frame(Kind::window, cut_, steps_, rows, payload_bytes(sizeof(Window), rows, bytes_));
+                        const auto before = source.file_read_bytes();
+                        Verdict verdict{};
+                        drafter->verify(window.tokens, rows, steps_, verdict.picks);
+                        std::memcpy(window_buf.data(), &window, sizeof window);
+                        std::memcpy(window_buf.data() + sizeof window, host_, rows * bytes_);
+                        tx_.send(req, window_buf.data());
+                        const auto response = rx_.receive(reply.data(), reply.size());
+                        check_reply(req, response);
+                        std::memcpy(&verdict, reply.data(), sizeof verdict);
+                        check_verdict(window, rows, verdict);
+                        require(verdict.proposals == 0 && response.bytes == payload_bytes(sizeof(Verdict), verdict.keep, drafter->feedback_bytes),
+                                "Wrong resident DFlash2 feedback payload");
+                        drafter->commit(verdict.keep);
+                        for (uint32_t i = 0; i < verdict.keep; ++i) {
+                            picked = verdict.picks[i];
+                            if (thinking && thought == policy.budget && picked != policy.close_think) {
+                                picked = policy.close_think;
+                                verdict.picks[i] = picked;
+                                forced = true;
+                            }
+                            eos = is_eos(picked);
+                            if (thinking) {
+                                thinking = picked != policy.close_think && !eos;
+                                if (thinking) ++thought;
+                            }
+                            require(!eos || i + 1 == verdict.keep, "DFlash2 committed beyond EOS");
+                            ++generated;
+                            std::printf("T %d\n", picked);
+                        }
+                        std::fflush(stdout);
+                        if (!eos && generated < limit) drafter->draft(window, rows, steps_, reply.data() + sizeof verdict, verdict);
+                        require(verdict.proposals < width_, "Invalid resident draft count");
+                        prior = verdict;
+                        live_.insert(live_.end(), window.tokens, window.tokens + verdict.keep);
+                        read_bytes.push_back(source.file_read_bytes() - before);
+                        read_bytes.insert(read_bytes.end(), verdict.keep - 1, 0);
+                        stats.add(rows, verdict.keep, req.bytes, response.bytes);
+                        resident_verified_ += verdict.keep;
+                        steps_ += verdict.keep;
+                        continue;
+                    }
+                    measured(input, steps_);
+                    const auto req = frame(Kind::activation, cut_, steps_, input, bytes_);
+                    tx_.send(req, host_);
+                    check_reply(req, rx_.receive(&picked, sizeof picked));
+                    require(valid_id(picked), "Tail returned an invalid token ID");
+                    live_.push_back(input);
+                    if (++steps_ < prompt.size()) continue;
+                    if (thinking && thought == policy.budget && picked != policy.close_think) {
+                        picked = policy.close_think;
+                        forced = true;
+                    }
+                    eos = is_eos(picked);
+                    if (thinking) {
+                        thinking = picked != policy.close_think && !eos;
+                        if (thinking) ++thought;
+                    }
+                    ++generated;
+                    std::printf("T %d\n", picked);
+                    std::fflush(stdout);
+                }
+                std::printf("SHM_GENERATION %u %u %u %s\n", generated, thought, unsigned(forced), eos ? "eos" : "length");
+                finish_head();
             } else {
                 char raw[max_grid]{};
                 const auto begin = rx_.receive(raw, sizeof raw, INFINITE);
@@ -447,11 +671,78 @@ public:
                     tx_.send(frame(Kind::stopped, cut_, 0, -1, 0), nullptr);
                     return 0;
                 }
-                prepare(std::string(raw, begin.bytes), nullptr);
-                std::puts("SHM_REQUEST"); std::fflush(stdout);
-                tx_.send(frame(Kind::begun, cut_, 0, -1, 0), nullptr);
-                follow(measured);
+                text = begin.bytes == 0;
+                begin_resident(prepare, std::string(raw, begin.bytes), nullptr, begin.position);
+                std::printf("SHM_REQUEST\nSHM_REUSED %u\n", resident_reused_);
+                std::fflush(stdout);
+                tx_.send(frame(Kind::begun, cut_, steps_, -1, 0), nullptr);
+                const auto room = tail_buffer.size() * sizeof(float);
+                auto* incoming = reinterpret_cast<uint8_t*>(tail_buffer.data());
+                for (;;) {
+                    const auto req = rx_.receive(incoming, room, frame_timeout);
+                    require(req.cut == cut_ && req.position == steps_, "Noncontiguous resident position or wrong layer boundary");
+                    if (req.kind == Kind::finish) { finish_tail(); break; }
+                    if (req.kind == Kind::checkpoint) {
+                        require(text, "Image requests cannot save a text checkpoint");
+                        save_checkpoint(save);
+                        tx_.send(frame(Kind::checkpointed, cut_, steps_, -1, 0), nullptr);
+                    } else if (req.kind == Kind::prefill) {
+                        const auto rows = static_cast<uint32_t>(req.input);
+                        require(text && rows <= prefill.capacity && rows < context_ - steps_ && req.bytes == prefill.bytes(rows),
+                                "Invalid batched prompt transfer");
+                        int64_t tokens[max_prefill];
+                        for (uint32_t i = 0; i < rows; ++i) {
+                            int32_t token;
+                            std::memcpy(&token, incoming + i * sizeof token, sizeof token);
+                            require(valid_id(token), "Invalid token in batched prompt transfer");
+                            tokens[i] = token;
+                            live_.push_back(token);
+                        }
+                        prefill_chunk(tokens, rows, steps_, tail_buffer.data() + rows);
+                        tx_.send(frame(Kind::prefilled, cut_, steps_, rows, 0), nullptr);
+                        record_prefill(rows, req.bytes);
+                    } else if (req.kind == Kind::window) {
+                        const auto rows = static_cast<uint32_t>(req.input);
+                        require(text && drafter && rows <= width_ && rows <= context_ - steps_ &&
+                                req.bytes == payload_bytes(sizeof(Window), rows, bytes_), "Invalid resident DFlash2 window");
+                        Window window{};
+                        std::memcpy(&window, incoming, sizeof window);
+                        require(window.remaining >= rows && window.remaining <= context_ - steps_, "Invalid resident draft remainder");
+                        for (uint32_t i = 0; i < rows; ++i) require(valid_id(window.tokens[i]), "Invalid resident candidate token");
+                        std::memcpy(host_, incoming + sizeof window, rows * bytes_);
+                        const auto before = source.file_read_bytes();
+                        Verdict verdict{};
+                        drafter->verify(window.tokens, rows, steps_, verdict.picks);
+                        verdict.keep = 1;
+                        while (verdict.keep < rows && verdict.picks[verdict.keep - 1] == window.tokens[verdict.keep]) ++verdict.keep;
+                        drafter->commit(verdict.keep);
+                        check_verdict(window, rows, verdict);
+                        drafter->feedback(reply.data() + sizeof verdict, verdict.keep);
+                        std::memcpy(reply.data(), &verdict, sizeof verdict);
+                        const auto returned = payload_bytes(sizeof(Verdict), verdict.keep, drafter->feedback_bytes);
+                        tx_.send(frame(Kind::verdict, cut_, steps_, req.input, returned), reply.data());
+                        live_.insert(live_.end(), window.tokens, window.tokens + verdict.keep);
+                        read_bytes.push_back(source.file_read_bytes() - before);
+                        read_bytes.insert(read_bytes.end(), verdict.keep - 1, 0);
+                        stats.add(rows, verdict.keep, req.bytes, returned);
+                        resident_verified_ += verdict.keep;
+                        steps_ += verdict.keep;
+                    } else {
+                        require(req.kind == Kind::activation && req.bytes == bytes_ && steps_ < context_ && valid_id(req.input),
+                                "Wrong resident activation size, token or context");
+                        std::memcpy(host_, incoming, bytes_);
+                        const int32_t picked = measured(req.input, steps_);
+                        require(valid_id(picked), "Invalid argmax in the tail stage");
+                        tx_.send(frame(Kind::token, cut_, steps_, req.input, sizeof picked), &picked);
+                        live_.push_back(req.input);
+                        ++steps_;
+                    }
+                }
             }
+            if (!text) { live_.clear(); checkpoints_.clear(); }
+            resident_window_bytes_ = stats.bytes;
+            if (stats.windows) std::printf("SHM_SPEC %u %u %u %llu %llu\n", stats.windows, stats.proposed, stats.accepted,
+                                          static_cast<unsigned long long>(stats.bytes), static_cast<unsigned long long>(stats.feedback));
             report(read_bytes);
         }
     }

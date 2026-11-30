@@ -13,10 +13,12 @@
 #include <string>
 
 namespace strata_tunnel {
-constexpr uint32_t protocol_magic = 0x31544853, protocol_version = 4, capacity = 1024 * 1024;
+constexpr uint32_t protocol_magic = 0x31544853, protocol_version = 8, capacity = 96 * 1024 * 1024;
 constexpr uint32_t max_window = 8;
+constexpr uint32_t max_prefill = 2048;
 constexpr DWORD frame_timeout = 120000, startup_timeout = 600000;
-enum class Kind : uint32_t { activation = 1, token, finish, finished, window, verdict, begin, begun, shutdown, stopped };
+enum class Kind : uint32_t { activation = 1, token, finish, finished, window, verdict, begin, begun, shutdown, stopped,
+                             prefill, prefilled, checkpoint, checkpointed };
 struct Window {
     uint32_t remaining;
     int32_t next_prompt;
@@ -47,14 +49,18 @@ inline void validate(const Header& header, size_t room) {
         ((header.kind == Kind::activation && header.bytes > 0) || (header.kind == Kind::token && header.bytes == sizeof(int32_t)));
     const bool speculative = header.input > 0 && header.input <= static_cast<int32_t>(max_window) &&
         ((header.kind == Kind::window && header.bytes > sizeof(Window)) || (header.kind == Kind::verdict && header.bytes >= sizeof(Verdict)));
-    const bool control = header.position == 0 && header.input == -1 &&
+    const bool prompt = header.input > 0 && header.input <= static_cast<int32_t>(max_prefill) &&
+        ((header.kind == Kind::prefill && header.bytes > static_cast<uint32_t>(header.input) * sizeof(int32_t)) ||
+         (header.kind == Kind::prefilled && header.bytes == 0));
+    const bool control = header.input == -1 &&
         ((header.kind == Kind::begin && header.bytes <= 12 + 64 * 12) ||
-         ((header.kind == Kind::begun || header.kind == Kind::shutdown || header.kind == Kind::stopped) && header.bytes == 0));
-    require(header.cut != 0 && (stop ? header.input == -1 && header.bytes == 0 : serial || speculative || control), "Invalid SHM frame");
+         ((header.kind == Kind::begun || header.kind == Kind::checkpoint || header.kind == Kind::checkpointed) && header.bytes == 0) ||
+         ((header.kind == Kind::shutdown || header.kind == Kind::stopped) && header.position == 0 && header.bytes == 0));
+    require(header.cut != 0 && (stop ? header.input == -1 && header.bytes == 0 : serial || speculative || prompt || control), "Invalid SHM frame");
 }
 inline std::string prefix(const std::string& id) {
     require(id.size() == 32 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos, "Expected a 32-digit hex run ID");
-    return "Local\\StrataTunnel-v4-" + id;
+    return "Local\\StrataTunnel-v" + std::to_string(protocol_version) + "-" + id;
 }
 struct Handle {
     HANDLE value = nullptr;
@@ -115,7 +121,9 @@ public:
 inline void check_reply(const Header& request, const Header& reply) {
     const auto expected = request.kind == Kind::activation ? Kind::token :
                           request.kind == Kind::window ? Kind::verdict :
+                          request.kind == Kind::prefill ? Kind::prefilled :
                           request.kind == Kind::begin ? Kind::begun :
+                          request.kind == Kind::checkpoint ? Kind::checkpointed :
                           request.kind == Kind::shutdown ? Kind::stopped : Kind::finished;
     require(reply.kind == expected &&
             reply.position == request.position && reply.cut == request.cut && reply.input == request.input, "Wrong SHM reply kind, layer, position or input token");

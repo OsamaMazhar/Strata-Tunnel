@@ -2,8 +2,10 @@
 setlocal
 if /i not "%CD%\"=="%~dp0" (echo Run from %~dp0 & exit /b 2)
 set "PINNED=b28ca95e3e6847f2d5e317994f253b66716deeaa"
-set "PATCHES=strata-v0.2.22-shm.patch strata-v0.2.22-shm-cache.patch strata-v0.2.22-shm-memory.patch strata-v0.2.22-lan-experts.patch strata-v0.2.22-shm-fixed-experts.patch strata-v0.2.22-shm-vision.patch strata-v0.2.22-shm-resident.patch"
-set "PATCHED_SOURCES=engine/src/program/generate.cpp engine/src/core/expert_source.cpp engine/src/core/verify.cpp engine/include/strata/core/verify.hpp"
+set "PREFILL_PATCH=strata-v0.2.22-shm-prefill.patch"
+set "RESUME_PATCH=strata-v0.2.22-shm-resume.patch"
+set "PATCHES=strata-v0.2.22-shm.patch strata-v0.2.22-shm-cache.patch strata-v0.2.22-shm-memory.patch strata-v0.2.22-lan-experts.patch strata-v0.2.22-shm-fixed-experts.patch strata-v0.2.22-shm-vision.patch strata-v0.2.22-shm-resident.patch %PREFILL_PATCH% %RESUME_PATCH%"
+set "PATCHED_SOURCES=engine/src/program/generate.cpp engine/src/core/expert_source.cpp engine/src/core/verify.cpp engine/include/strata/core/verify.hpp engine/src/prefill/prefill.cpp engine/include/strata/prefill/prefill.hpp"
 if /i "%~1"=="check-patches" goto :check_patches
 set "CUDA_ARCH=120-real"
 set "ENGINE_BUILD=artifacts\shm-engine"
@@ -29,21 +31,29 @@ if /i not "%~1"=="configure" if /i not "%~1"=="sm86" (
 if /i "%~1"=="bridge-check" exit /b 0
 for /f %%H in ('git -C upstream rev-parse HEAD') do set "UPSTREAM_HEAD=%%H"
 if /i not "%UPSTREAM_HEAD%"=="%PINNED%" (echo Expected the Strata v0.2.22 checkout & exit /b 2)
-git -C upstream apply --reverse --check --recount "%CD%\patches\strata-v0.2.22-shm-resident.patch" >nul 2>nul
-if not errorlevel 1 (
-	call :check_patches || exit /b 1
-) else (
-	git -C upstream apply --reverse --check --recount "%CD%\patches\strata-v0.2.22-shm-vision.patch" >nul 2>nul
+git -C upstream apply --reverse --check --recount "%CD%\patches\%RESUME_PATCH%" >nul 2>nul
+if not errorlevel 1 goto :validate_worker_patches
+git -C upstream apply --reverse --check --recount "%CD%\patches\%PREFILL_PATCH%" >nul 2>nul
+if errorlevel 1 (
+	git -C upstream apply --check --recount "%CD%\patches\%PREFILL_PATCH%" >nul 2>nul
 	if not errorlevel 1 (
-		call :apply_patch "%CD%\patches\strata-v0.2.22-shm-resident.patch" || exit /b 1
-		call :check_patches || exit /b 1
+		call :apply_patch "%CD%\patches\%PREFILL_PATCH%" || exit /b 1
 	) else (
-		for %%P in (%PATCHES%) do call :apply_patch "%CD%\patches\%%P" || exit /b 1
+		git -C upstream apply --reverse --check --recount "%CD%\patches\strata-v0.2.22-shm-vision.patch" >nul 2>nul
+		if not errorlevel 1 (
+			call :apply_patch "%CD%\patches\strata-v0.2.22-shm-resident.patch" || exit /b 1
+			call :apply_patch "%CD%\patches\%PREFILL_PATCH%" || exit /b 1
+		) else (
+			for %%P in (%PATCHES%) do call :apply_patch "%CD%\patches\%%P" || exit /b 1
+		)
 	)
 )
+call :apply_patch "%CD%\patches\%RESUME_PATCH%" || exit /b 1
+:validate_worker_patches
+call :check_patches || exit /b 1
 set "CL=/DSTRATA_TUNNEL_WORKER /DSTRATA_TUNNEL_EXPERT_LAN %CL%"
 set "INCLUDE=%CD%;%INCLUDE%"
-cmake -S upstream\engine -B "%ENGINE_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCH% -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON
+cmake -S upstream\engine -B "%ENGINE_BUILD%" -G Ninja -DCMAKE_PROJECT_INCLUDE="%CD%\tunnel-worker-build.cmake" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCH% -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON
 if errorlevel 1 exit /b 1
 if /i "%~1"=="configure" exit /b 0
 cmake --build "%ENGINE_BUILD%" --target strata --parallel 4

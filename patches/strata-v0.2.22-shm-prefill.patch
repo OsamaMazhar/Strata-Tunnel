@@ -1,0 +1,135 @@
+diff --git a/engine/include/strata/prefill/prefill.hpp b/engine/include/strata/prefill/prefill.hpp
+index 7a110cd..166ac30 100644
+--- a/engine/include/strata/prefill/prefill.hpp
++++ b/engine/include/strata/prefill/prefill.hpp
+@@ -288,6 +288,14 @@ public:
+     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
+         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
+     }
++#ifdef STRATA_TUNNEL_WORKER
++    // A remote peer supplies the residual rows on later stages. The head exposes its rows via on_chunk.
++    void set_tunnel_stage(int64_t layer_begin, int64_t layer_end) {
++        set_stage(layer_begin, layer_end, nullptr);
++        tunnel_stage_ = true;
++    }
++    bool run_tunnel_chunk(const int64_t* tokens, int64_t n, int64_t pos0, const float* incoming, std::string& err);
++#endif
+ 
+     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
+     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
+@@ -391,6 +399,9 @@ private:
+     bool force_single_ = false, force_planned_ = false;
+     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens
+     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
++#ifdef STRATA_TUNNEL_WORKER
++    bool tunnel_stage_ = false;
++#endif
+     /// STRATA_HANDOFF_PIPE: the previous stage's per-piece "landed in hand_in_" events (cudaEvent_t[hand_pieces_],
+     /// on its device) when it copies the chunk in pieces without a host wait; null with the one-copy hand-off
+     const void* hand_ev_ = nullptr;
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 20df480..1cdc0aa 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -2479,7 +2479,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+     }
+     cudaGetDevice(&m.device);
+     if (stage_le_ < 0) stage_le_ = g.n_layers;
+-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
++    bool outgoing_stage = next_ != nullptr;
++#ifdef STRATA_TUNNEL_WORKER
++    outgoing_stage |= tunnel_stage_ && stage_lb_ == 0;
++#endif
++    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != outgoing_stage) {
+         err = "prefill: the stage's layer range is wrong";
+         return false;
+     }
+@@ -9626,6 +9630,19 @@ bool Prefill::reserve_uploads(int64_t T) {
+     return ok;
+ }
+ 
++#ifdef STRATA_TUNNEL_WORKER
++bool Prefill::run_tunnel_chunk(const int64_t* tokens, int64_t n, int64_t pos0, const float* incoming, std::string& err) {
++    if (!tunnel_stage_ || n < 1 || n > chunk() || (incoming == nullptr) != (stage_lb_ == 0)) {
++        err = "prefill: the tunnel chunk does not match its stage";
++        return false;
++    }
++    hand_in_ = incoming;
++    const bool ok = run_impl(tokens, n, pos0, err);
++    hand_in_ = nullptr;
++    return ok;
++}
++#endif
++
+ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+ #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -13075,6 +13075,18 @@
+         // point into the drafter's expert block.  The room's LAYOUT is a start-up property - it costs nothing to
+         // hold (no allocation, no VRAM: the slots ARE the drafter's bytes) - and a prompt takes it by moving that
+         // path's ring count (set_ring_room_active), so any later rebuild here re-carves it the same way.
++#ifdef STRATA_TUNNEL_WORKER
++        uint32_t tunnel_prefill_rows = 0;
++        if (const char* rows = std::getenv("STRATA_TUNNEL_PREFILL_ROWS")) {
++            tunnel_prefill_rows = strata_tunnel::number(rows);
++            if (!std::getenv("STRATA_TUNNEL_RESIDENT") || tunnel_prefill_rows < 2 || tunnel_prefill_rows > strata_tunnel::max_prefill) {
++                std::fprintf(stderr, "strata SHM worker: invalid resident prompt batch size\n");
++                return 1;
++            }
++            const auto span = strata_tunnel::owned_layers(strata_tunnel::setting("STRATA_TUNNEL_ROLE").c_str(), (int) g.n_layers);
++            sp.set_tunnel_stage(span.begin, span.end);
++        }
++#endif
+         strata::prefill::Prefill* room_path = nullptr;
+         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
+             room_path = nullptr;
+@@ -13175,10 +13187,10 @@
+ #ifdef STRATA_TUNNEL_WORKER
+             if (tunnel_role) {
+                 if (multi_gpu || any_loan || o.batch > 0 || peer.valid()) {
+-                    std::fprintf(stderr, "SHM row workers do not support batched prompt paths or helpers\n");
++                    std::fprintf(stderr, "SHM workers require their own prompt buffers and no local helper\n");
+                     return 1;
+                 }
+-                break;
++                if (!tunnel_prefill_rows) break;
+             }
+ #endif
+             const int r = init_prompt_paths();
+@@ -13750,6 +13762,24 @@
+                     return pick;
+                 };
+                 if (resident) {
++                    strata_tunnel::require(!tunnel_prefill_rows || sp.chunk() >= tunnel_prefill_rows,
++                                           "The allocated prompt buffers are smaller than the requested tunnel batch");
++                    const auto residual_floats = static_cast<uint32_t>(g.hc * g.n_embd);
++                    float* prompt_handoff = nullptr;
++                    if (tunnel_prefill_rows && head) {
++                        sp.on_chunk = [&](const float* rows, int64_t n, int64_t, std::string& why) {
++                            const auto result = cudaMemcpy(prompt_handoff, rows, size_t(n) * residual_floats * sizeof(float),
++                                                           cudaMemcpyDeviceToHost);
++                            if (result != cudaSuccess) why = cudaGetErrorString(result);
++                            return result == cudaSuccess;
++                        };
++                    }
++                    const strata_tunnel::PrefillBatch prefill{tunnel_prefill_rows, residual_floats,
++                        [&](const int64_t* tokens, uint32_t rows, uint32_t pos, float* handoff) {
++                            if (head) prompt_handoff = handoff;
++                            if (!sp.run_tunnel_chunk(tokens, rows, pos, head ? nullptr : handoff, err))
++                                throw std::runtime_error(err);
++                        }};
+                     const auto prepare = [&](const std::string& grid, const char* embeddings) {
+                         bool upload = has_image || !grid.empty();
+                         has_image = !grid.empty();
+@@ -13772,7 +13802,7 @@
+                         strata::core::session_zero(ss, g, nullptr, main_cs);
+                         strata_tunnel::require(cudaDeviceSynchronize() == cudaSuccess, "Cannot reset request state");
+                     };
+-                    return worker.run_resident(xcache, src, g.n_expert, prepare, step);
++                    return worker.run_resident(xcache, src, g.n_expert, prepare, step, prefill);
+                 }
+                 return worker.run(xcache, src, g.n_expert, step);
+             } catch (const std::exception& error) {

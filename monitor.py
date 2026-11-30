@@ -22,8 +22,8 @@ from urllib.request import ProxyHandler, build_opener
 
 
 STAGE_FIELDS = (
-    'run_id', 'role', 'layer_range', 'model', 'phase', 'updated_at', 'prompt_tokens', 'context_tokens',
-    'requested_tokens', 'generated_tokens', 'reasoning_budget_tokens',
+    'run_id', 'role', 'layer_range', 'model', 'phase', 'updated_at', 'prompt_tokens', 'prompt_tokens_processed', 'context_tokens',
+    'requested_tokens', 'generated_tokens', 'reasoning_budget_tokens', 'reused',
     'draft', 'ttft_ms', 'decode_tokens_s', 'expert_gpu_slots', 'expert_ram_slots', 'expert_ram_bytes',
     'expert_file_bytes', 'forward_payload_bytes', 'reverse_payload_bytes', 'drafts_proposed', 'drafts_accepted',
     'worker_pid', 'requests_served',
