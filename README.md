@@ -340,10 +340,16 @@ These timings exclude process startup and model loading.
 
 The repository includes the bridge and worker sources, build scripts, upstream
 patches, CMD entry point, sample configs, monitor and dashboard, parity reference,
-project logo, and the upstream [MIT notice](licenses/Strata-MIT.txt). Fetch the
-pinned upstream source and model assets during setup. Machine-local configs,
-credentials, binaries, weights, and raw logs stay local. The experiment history
-below references logs from the local `artifacts/` folder.
+and project logo. Fetch the pinned upstream source and model assets during
+setup. Machine-local configs, credentials, model weights, and raw logs stay
+local. The experiment history below references logs from the local `artifacts/`
+folder.
+
+## License
+
+Strata-Tunnel is licensed under the [MIT License](LICENSE). The patched Strata
+code carries its [upstream MIT notice](licenses/Strata-MIT.txt). Obtain model
+weights and runtime dependencies under their respective upstream terms.
 
 ## Historical baselines
 
