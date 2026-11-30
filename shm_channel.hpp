@@ -13,7 +13,8 @@
 #include <string>
 
 namespace strata_tunnel {
-constexpr uint32_t protocol_magic = 0x31544853, protocol_version = 8, capacity = 96 * 1024 * 1024;
+constexpr uint32_t protocol_magic = 0x31544853, protocol_version = 9, capacity = 96 * 1024 * 1024;
+constexpr size_t vision_digest_bytes = 32, max_vision_grid_bytes = 12 + 64 * (12 + vision_digest_bytes);
 constexpr uint32_t max_window = 8;
 constexpr uint32_t max_prefill = 2048;
 constexpr DWORD frame_timeout = 120000, startup_timeout = 600000;
@@ -53,7 +54,7 @@ inline void validate(const Header& header, size_t room) {
         ((header.kind == Kind::prefill && header.bytes > static_cast<uint32_t>(header.input) * sizeof(int32_t)) ||
          (header.kind == Kind::prefilled && header.bytes == 0));
     const bool control = header.input == -1 &&
-        ((header.kind == Kind::begin && header.bytes <= 12 + 64 * 12) ||
+        ((header.kind == Kind::begin && header.bytes <= max_vision_grid_bytes) ||
          ((header.kind == Kind::begun || header.kind == Kind::checkpoint || header.kind == Kind::checkpointed) && header.bytes == 0) ||
          ((header.kind == Kind::shutdown || header.kind == Kind::stopped) && header.position == 0 && header.bytes == 0));
     require(header.cut != 0 && (stop ? header.input == -1 && header.bytes == 0 : serial || speculative || prompt || control), "Invalid SHM frame");

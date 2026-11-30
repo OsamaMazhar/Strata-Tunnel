@@ -43,11 +43,12 @@ diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
                  }
  #endif
                  bool image_graph = false, has_image = grid_file != nullptr;
-@@ -13780,7 +13783,28 @@
+@@ -13780,8 +13783,24 @@
                              if (!sp.run_tunnel_chunk(tokens, rows, pos, head ? nullptr : handoff, err))
                                  throw std::runtime_error(err);
                          }};
 -                    const auto prepare = [&](const std::string& grid, const char* embeddings) {
+-                        bool upload = has_image || !grid.empty();
 +                    std::map<uint32_t, ConvCheckpoint> checkpoints;
 +                    const auto save = [&](const std::vector<int32_t>& ids) {
 +                        auto& checkpoint = checkpoints[static_cast<uint32_t>(ids.size())];
@@ -65,15 +66,27 @@ diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
 +#endif
 +                        strata::core::conversation_checkpoint_join(nullptr);
 +                        checkpoints.erase(checkpoints.upper_bound(resume), checkpoints.end());
++                        const bool upload = has_image || !grid.empty();
+                         has_image = !grid.empty();
+                         if (has_image) {
+                             std::istringstream input(grid);
+@@ -13790,6 +13809,7 @@
+                             for (size_t c = 0; c < mrope_host.size() / 3; ++c)
+                                 mrope_host[c * 3] = mrope_host[c * 3 + 1] = mrope_host[c * 3 + 2] = static_cast<int32_t>(c);
+                         }
++                        sp.embd_rows = has_image && head ? vision.prefill_rows() : nullptr;
+                         if (upload)
+                             strata_tunnel::require(cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                                               cudaMemcpyHostToDevice) == cudaSuccess, "Cannot upload request positions");
+@@ -13799,10 +13819,15 @@
+                             local.set_tunnel_image_row(nullptr);
+                             image_graph = false;
+                         }
 +                        if (resume) {
 +                            if (restore && !strata::core::conversation_checkpoint_restore(checkpoints.at(resume), ss, g, err))
 +                                throw std::runtime_error(err);
 +                            return;
 +                        }
-                         bool upload = has_image || !grid.empty();
-                         has_image = !grid.empty();
-                         if (has_image) {
-@@ -13802,7 +13826,7 @@
                          strata::core::session_zero(ss, g, nullptr, main_cs);
                          strata_tunnel::require(cudaDeviceSynchronize() == cudaSuccess, "Cannot reset request state");
                      };

@@ -1,24 +1,27 @@
 # Strata Tunnel
 
+<img src="assets/strata-tunnel-logo.png" alt="Strata Tunnel logo" width="184">
+
 Strata Tunnel runs one Qwen3.8-Flash-Next model across two Windows CUDA hosts.
 Each worker holds a contiguous range of layers, including its own KV and
 expert cache. The patched Strata engine exchanges data over local shared
 memory with the bridge, which sends the activations and verification results
-over direct TCP. The [resident vision API](#dual-host-vision-api) serves
-Q4_K_XL with a fixed 31/17 split and a separate monitoring endpoint. In the
-DFlash2 benchmark, the 5070 runs DFlash2 and layers 0–23. The 3060 verifies
-the result through layers 24–47 and returns the target token IDs and the
-accepted rows' DFlash2 features.
+over direct TCP. The [resident API](#dual-host-vision-api) serves Q4_K_XL
+with a fixed 31/17 split, 128K context, optional vision and DFlash2, and a
+separate monitor.
 
-The runnable preset covers one greedy request using the Flash-Next
-UD-IQ3_XXS-v31 snapshot, the default 24/24 cut, and the Qwen CUDA engine from
-Strata v0.2.22. It has been tested with 1,024 context cells and k8v4 KV.
-Using the bridge with another inference engine requires an adapter for that
-engine's layer boundary, activation layout, and state commit logic.
+Start with the [deployment guide](docs/deployment.md) for the two host roles,
+SSH/SFTP setup, required ports, direct Ethernet, and API access from a third
+machine. The [IQ3 24/24 preset](#build-and-run-the-dflash2-preset) below is a
+separate single-request benchmark. Using the bridge with another inference
+engine requires an adapter for its layer boundary, activation layout, and
+state commit logic.
 
 ## Windows CMD 快速开始
 
-这个入口运行 **Qwen3.8-Flash-Next UD-Q4_K_XL v3.1 双机常驻 API**。默认拓扑是主机 31 层、从机 17 层，128K 上下文，KV 格式为 k8v4，显存 KV 窗口为 32,768。支持文本前缀续算和可选的 DFlash2。主、从机都用 Windows x64 和 CUDA，实测组合为 RTX 5070 12 GB 加 RTX 3060 12 GB。可以直接使用 CMD 和配置文件。
+这个入口运行 **Qwen3.8-Flash-Next UD-Q4_K_XL v3.1 双机常驻 API**。默认拓扑是主机 31 层、从机 17 层，128K 上下文，KV 格式为 k8v4，显存 KV 窗口为 32,768。支持图文分块和前缀续算，文本解码可选 DFlash2。主、从机都用 Windows x64 和 CUDA，实测组合为 RTX 5070 12 GB 加 RTX 3060 12 GB。可以直接使用 CMD 和配置文件。
+
+首次部署先核对两端软硬件、SSH/SFTP、模型文件和内网端口。从第三台机器使用 OMP、Agent 或监控时，按部署指南单独开放主机端口。 [双机部署指南](docs/deployment.md)
 
 ### 构建和准备文件
 
@@ -56,19 +59,25 @@ python prepare-tunnel-assets.py --role tail --model-root "C:\Models\Qwen-Q4-v31"
 
 ### CMD 启动和参数
 
-在主机启动当前实测档。API 在 `127.0.0.1:8080/v1`。启动时主机会经 SSH 部署并拉起从机 worker，Ctrl+C 可结束服务。
+先在主机启动纯文本档。API 在 `127.0.0.1:8080/v1`。主机会经 SSH 部署并拉起从机 worker。出现 `Dual API ready` 后，在另一个 CMD 窗口运行 `curl`。在服务窗口按 Ctrl+C 可结束服务。
 
 ```bat
 run-tunnel.cmd --help
-run-tunnel.cmd --config .local\tunnel.json --port 8080 --prefill-batch 2048 --drafting dflash2
+run-tunnel.cmd --config .local\tunnel.json --port 8080 --prefill-batch 2048 --no-vision --drafting off
+```
+
+```bat
 curl http://127.0.0.1:8080/v1/models
 ```
+
+配置好资产后，启动时加 `--vision` 开启图文输入，或用 `--drafting dflash2` 开启文本草稿验证。
 
 | 参数 | 意义和调法 |
 | --- | --- |
 | `--config FILE` | 双机配置文件。CMD 入口从仓库目录解析相对路径。 |
 | `--port N` | 主机的本地 HTTP API 端口，默认 `8080`。层间 TCP 端口由 `bridge_port` 单独设置。 |
-| `--prefill-batch N` | 文本预填充块大小。`0` 用串行路径，`2–2048` 用分块。块越大，临时显存和单次桥接帧越大。 |
+| `--prefill-batch N` | 图文请求的预填充块大小。`0` 用串行路径，`2–2048` 用分块。块越大，临时显存和单次桥接帧越大。 |
+| `--vision`、`--no-vision` | 显式开启或关闭 API 的图片输入。开启需要配置 `vision` 资产。省略开关时沿用配置文件。 |
 | `--drafting off\|dflash2` | 文本解码是否启用草稿。`dflash2` 由主机起草、两端验证，图像请求走串行目标路径。 |
 | `--draft-conf N` | DFlash2 提议候选的最低置信度，默认 `0.7`，范围 `0–1`。提高它会减少低置信度提议。 |
 | `--head-experts N`、`--tail-experts N` | 两端固定放到显存的专家数。增大数值会占用更多显存，同时减少专家 RAM 占用。 |
@@ -239,11 +248,12 @@ launcher reads the local installation settings from
 The API loads both Qwen stages at startup and reuses the same processes for
 successive requests. It uses the Q4_K_XL v31 model revision above, a verified
 Q8_0 Engram, 131,072 context cells, the fixed 31/17 split, and greedy
-generation. A text request can resume the last text conversation at its live
-position or at a saved prompt boundary that matches the new token prefix on
-both stages. A request without a matching boundary starts cold. The v31 BF16 projector encodes images
-on the head host's CPU. The tail receives the position grid and boundary
-activations.
+generation. Text and image requests can resume the last conversation at its
+live position or at a saved prompt boundary. The new prefix must match the
+token IDs and the positions, dimensions and SHA-256 fingerprints of its image
+embeddings. A request without a matching boundary starts cold. The v31 BF16
+projector encodes images on the head host's CPU. The tail receives the position
+grid and boundary activations.
 
 1. Build both engines using the commands above and install the Python
    dependencies with `python -m pip install -r upstream/terminal/requirements.txt`
@@ -282,35 +292,37 @@ BF16 projector with SHA-256
 ```
 
 ```powershell
-.\run-tunnel.cmd --config .\.local\tunnel.json --prefill-batch 2048
-Invoke-RestMethod http://127.0.0.1:8080/v1/models
+.\run-tunnel.cmd --config .\.local\tunnel.json --prefill-batch 2048 --vision
 ```
+
+After `Dual API ready`, run `Invoke-RestMethod http://127.0.0.1:8080/v1/models`
+in another terminal.
 
 The API listens on loopback and provides OpenAI-compatible chat completions,
 including SSE, tool calls, and `image_url` data URLs. The model ID is
 `qwen3.8-flash-next-q4-k-xl-v31-q8-0-dual-vision`. A LAN client such as OMP
-can connect through a LAN relay on the head. Keep the monitor on its own port
-using the command above. In a LocalLlama installation with the companion
-launcher integration, choose **文本预填充** on the **LAN 转发** page, then
-select **双机视觉 API（固定档）** on the head. The panel offers 256 (default),
-512, 2048 and serial. Change the selection before starting the pair.
+can connect through a LAN relay on the head and use the separate monitor port.
+See the [LAN setup](docs/deployment.md#lan-client-access) for the forwarding
+and client settings. The example config starts with vision disabled. Omit the
+flag to follow the config, or use `--no-vision` to override it.
 
-For experimental pipelined text prefill, set `prefill_batch` in the local
-tunnel config. The launcher offers 256, 512, and 2048 rows. Blocks above 512
-reserve more GPU memory for prefill and move some expert weights to local RAM.
-An omitted key or `0` selects serial prefill. `--prefill-batch` overrides the
-config for the current launch.
-Each stage runs its native prompt kernels on a block, and
-the head computes the next block while the tail consumes the current one.
+For pipelined text and image prefill, set `prefill_batch` to 2–2048 in the
+local config, or use `--prefill-batch` for the current launch. Blocks above 512
+use a default expert allocation that leaves more GPU memory for prefill.
+Omit the key or set it to `0` for serial prefill. During batched prefill, the
+head can compute the next block while the tail consumes the current one.
 
 Set `drafting` to `dflash2` in the local config with the head's `draft_model`
 and `draft_vocab` paths to enable two-position verification for text decode.
 The head loads the drafter and both stages verify the target rows before
 commit. The drafter uses target features from the decode windows. Image
-requests use the serial target path. Use `--drafting off` for a control run.
-The final prompt position and generated tokens use the verifier. Image
-requests use the serial path. The workers clear the session state at each
-request boundary, even while the model stays resident.
+requests use the serial target decode path. Use `--drafting off` for a control run.
+
+In one synthetic 36K-token test with 2,048-row blocks, adding a red image
+after a long text request reused 34,816 tokens. Repeating the same image
+reused 36,080 tokens, while replacing it with a same-size blue image reused
+the text prefix and recomputed the image. The response identified the new
+color. Both stages reported zero expert file reads in this test.
 
 One 8,192-input, 32-output text benchmark on the fixed Q4_K_XL pair measured
 347.5 seconds to the first token in serial mode, 98.3 at 64 rows, 38.2 at
@@ -326,12 +338,12 @@ These timings exclude process startup and model loading.
 
 ### Repository contents
 
-Publish the bridge, worker headers, build files, upstream patches, stage
-launcher, monitor, parity reference, documentation, and the upstream
-[MIT notice](licenses/Strata-MIT.txt). Fetch the pinned upstream source
-separately. Keep model and drafter weights, CUDA DLLs, local settings, build
-outputs, and raw run logs outside Git. The sections below retain the local
-experiment history and link to raw logs under the ignored `artifacts/` folder.
+The repository includes the bridge and worker sources, build scripts, upstream
+patches, CMD entry point, sample configs, monitor and dashboard, parity reference,
+project logo, and the upstream [MIT notice](licenses/Strata-MIT.txt). Fetch the
+pinned upstream source and model assets during setup. Machine-local configs,
+credentials, binaries, weights, and raw logs stay local. The experiment history
+below references logs from the local `artifacts/` folder.
 
 ## Historical baselines
 

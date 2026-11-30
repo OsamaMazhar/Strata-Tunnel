@@ -33,7 +33,6 @@ def build_grid(ids, embeddings, destination):
     grids = []
     rows_total = 0
     with Path(embeddings).open('rb') as source:
-        file_size = os.fstat(source.fileno()).st_size
         while header := source.read(20):
             if len(header) != 20 or len(grids) >= 64:
                 raise ValueError('Invalid vision embeddings header or image count')
@@ -45,15 +44,19 @@ def build_grid(ids, embeddings, destination):
             start = positions[rows_total]
             if start + rows >= len(ids) or positions[end - 1] != start + rows - 1:
                 raise ValueError('An image requires contiguous image tokens followed by text or an end marker')
-            source.seek(rows * width * 4, os.SEEK_CUR)
-            if source.tell() > file_size:
-                raise ValueError('Truncated vision embeddings')
-            grids.append((start, nx, ny))
+            digest = hashlib.sha256()
+            remaining = rows * width * 4
+            while remaining:
+                block = source.read(min(remaining, 1024 * 1024))
+                if not block:
+                    raise ValueError('Truncated vision embeddings')
+                digest.update(block)
+                remaining -= len(block)
+            grids.append(struct.pack('<III', start, nx, ny) + digest.digest())
             rows_total = end
     if not grids or rows_total != len(positions):
         raise ValueError('The prompt and vision embeddings have different image token counts')
-    destination.write_bytes(struct.pack('<4sII', b'VPL1', len(ids), len(grids)) +
-                            b''.join(struct.pack('<III', *grid) for grid in grids))
+    destination.write_bytes(struct.pack('<4sII', b'VPL2', len(ids), len(grids)) + b''.join(grids))
 
 
 class DualEngine:
@@ -133,9 +136,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--port', type=int, default=8080, help='loopback upstream port for the existing LAN bridge')
-    parser.add_argument('--prefill-batch', type=int, help='text prefill rows per batch (0 for serial), overriding the config')
+    parser.add_argument('--prefill-batch', type=int, help='text and image prefill rows per batch (0 for serial), overriding the config')
     parser.add_argument('--drafting', choices=('off', 'dflash2'), help='override the resident text draft mode')
     parser.add_argument('--draft-conf', type=float, help='minimum cumulative DFlash2 confidence (default 0.7)')
+    parser.add_argument('--vision', action=argparse.BooleanOptionalAction, default=None,
+                        help='enable configured vision assets or start a text-only API with --no-vision')
     for role in ('head', 'tail'):
         parser.add_argument(f'--{role}-experts', type=int, help=f'fixed number of {role} GPU experts')
         parser.add_argument(f'--{role}-ram-gib', type=int, help=f'RAM budget in GiB for the {role} experts')
@@ -150,6 +155,9 @@ def main():
         if value is not None:
             config[key] = value
     drafting = config.get('drafting', 'off')
+    vision_settings = config.get('vision') if args.vision is not False else None
+    if args.vision is True and vision_settings is None:
+        parser.error('--vision requires a vision section in the config')
     try:
         placement = resident_placement(config)
     except ValueError as error:
@@ -160,7 +168,7 @@ def main():
     from serve.server import HOLD_KEY, Service, Vision, serve
 
     vision = None
-    if (settings := config.get('vision')) is not None:
+    if (settings := vision_settings) is not None:
         mmproj = Path(settings['mmproj'])
         with mmproj.open('rb') as stream:
             if mmproj.stat().st_size != PROJECTOR_BYTES or hashlib.file_digest(stream, 'sha256').hexdigest() != PROJECTOR_SHA256:
@@ -179,7 +187,7 @@ def main():
         temporary = state_path.with_name(f'{state_path.name}.{os.getpid()}.tmp')
         DUAL['write_json'](temporary, {'state': phase, 'pid': os.getpid(), 'run_id': cluster.folder.name,
                                       'log_dir': str(cluster.folder), 'prefill_batch': prefill_batch,
-                                      'drafting': drafting, **data})
+                                      'drafting': drafting, 'vision': vision is not None, **data})
         temporary.replace(state_path)
 
     with (OUTPUT / '.dual-q8.lock').open('a+b') as lock:
@@ -192,7 +200,8 @@ def main():
             raise RuntimeError('The fixed dual-machine profile is already in use') from error
         try:
             state('loading')
-            print(f'Text prefill batch: {prefill_batch or "serial"}', flush=True)
+            print(f'Prefill batch: {prefill_batch or "serial"}', flush=True)
+            print(f'Vision: {"on" if vision else "off"}', flush=True)
             print(f'Text drafting: {drafting}', flush=True)
             for role, (_, fixed, gib) in placement.items():
                 print(f'{role}: {fixed} GPU experts, {gib} GiB expert RAM budget', flush=True)
@@ -206,7 +215,7 @@ def main():
             service.terminal_topology_mode = 'two hosts, fixed 31/17 split'
             httpd = serve(service, host='127.0.0.1', port=args.port)
             state('ready', head_pid=cluster.head.pid, tail_pid=cluster.tail_pid)
-            print(f'Dual vision API ready at http://127.0.0.1:{httpd.server_address[1]}/v1', flush=True)
+            print(f'Dual API ready at http://127.0.0.1:{httpd.server_address[1]}/v1', flush=True)
             while cluster.alive() and not marker.exists():
                 time.sleep(0.5)
             if not marker.exists():

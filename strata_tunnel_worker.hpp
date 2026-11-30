@@ -2,6 +2,7 @@
 #include "shm_channel.hpp"
 #include <cuda_runtime_api.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -39,6 +40,26 @@ inline std::vector<int> draft_taps(int layers) {
 }
 
 struct LayerSpan { int begin, end; };
+struct VisionKey {
+    uint32_t start, nx, ny;
+    std::array<char, vision_digest_bytes> digest;
+    bool operator==(const VisionKey&) const = default;
+};
+static_assert(sizeof(VisionKey) == 12 + vision_digest_bytes);
+
+inline std::vector<VisionKey> resident_vision_keys(const std::string& grid, size_t prompt_size = 0) {
+    if (grid.empty()) return {};
+    uint32_t header[3]{};
+    require(grid.size() >= sizeof header, "Missing resident vision grid header");
+    std::memcpy(header, grid.data(), sizeof header);
+    require(header[0] == 0x324c5056 && header[2] > 0 && header[2] <= 64 &&
+            grid.size() == sizeof header + sizeof(VisionKey) * header[2] &&
+            (!prompt_size || header[1] == prompt_size), "Invalid resident vision grid metadata");
+    std::vector<VisionKey> keys(header[2]);
+    std::memcpy(keys.data(), grid.data() + sizeof header, keys.size() * sizeof(VisionKey));
+    return keys;
+}
+
 struct PrefillBatch {
     uint32_t capacity = 0, residual_floats = 0;
     std::function<void(const int64_t*, uint32_t, uint32_t, float*)> run;
@@ -56,6 +77,7 @@ class VisionPrompt {
     static constexpr int32_t image_pad = 248056;
     std::vector<int32_t> image_rows_;
     std::vector<float> embeddings_;
+    std::vector<const float*> prefill_rows_;
     size_t width_ = 0;
 
 public:
@@ -66,8 +88,10 @@ public:
 
     void load(std::istream& grids, const char* embeddings_path, size_t width, std::vector<int32_t>& rope) {
         embeddings_.clear();
+        prefill_rows_.clear();
         uint32_t header[3]{};
-        require(grids.read(reinterpret_cast<char*>(header), sizeof header) && header[0] == 0x314c5056 &&
+        require(grids.read(reinterpret_cast<char*>(header), sizeof header) &&
+                (header[0] == 0x314c5056 || header[0] == 0x324c5056) &&
                 header[1] > 0 && header[1] < rope.size() / 3 && header[2] > 0 && header[2] <= 64,
                 "Invalid tunnel vision grid header");
         width_ = width;
@@ -82,6 +106,10 @@ public:
         for (uint32_t i = 0; i < header[2]; ++i) {
             uint32_t grid[3]{};
             require(static_cast<bool>(grids.read(reinterpret_cast<char*>(grid), sizeof grid)), "Truncated tunnel vision grid");
+            if (header[0] == 0x324c5056) {
+                char digest[vision_digest_bytes];
+                require(static_cast<bool>(grids.read(digest, sizeof digest)), "Truncated resident vision fingerprint");
+            }
             const uint64_t rows = static_cast<uint64_t>(grid[1]) * grid[2];
             require(grid[0] >= cell && rows > 0 && rows <= 16384 && grid[0] + rows < header[1],
                     "Invalid tunnel vision grid range");
@@ -107,7 +135,16 @@ public:
         require(grids.peek() == EOF && (!embeddings_path || embeddings.peek() == EOF), "Unexpected data after tunnel vision records");
         for (; cell < rope.size() / 3; ++cell, ++position)
             rope[cell * 3] = rope[cell * 3 + 1] = rope[cell * 3 + 2] = position;
+        if (embeddings_path) {
+            prefill_rows_.resize(image_rows_.size());
+            for (size_t i = 0; i < image_rows_.size(); ++i) {
+                const auto image = image_rows_[i];
+                prefill_rows_[i] = image < 0 ? nullptr : embeddings_.data() + static_cast<size_t>(image) * width_;
+            }
+        }
     }
+
+    const float* const* prefill_rows() const { return prefill_rows_.empty() ? nullptr : prefill_rows_.data(); }
 
     const float* embedding(uint32_t position, int32_t token) const {
         const int32_t row = position < image_rows_.size() ? image_rows_[position] : -1;
@@ -136,10 +173,18 @@ class Worker {
     uint64_t resident_window_bytes_ = 0;
     std::vector<int32_t> live_;
     std::vector<uint32_t> checkpoints_;
+    std::vector<VisionKey> live_images_;
 
-    uint32_t reusable(const std::vector<int32_t>& prompt) const {
+    uint32_t matching_images(const std::vector<VisionKey>& images, uint32_t limit) const {
+        const auto miss = std::mismatch(live_images_.begin(), live_images_.end(), images.begin(), images.end());
+        if (miss.first != live_images_.end()) limit = std::min(limit, miss.first->start);
+        if (miss.second != images.end()) limit = std::min(limit, miss.second->start);
+        return limit;
+    }
+
+    uint32_t reusable(const std::vector<int32_t>& prompt, const std::vector<VisionKey>& images) const {
         const auto end = std::mismatch(live_.begin(), live_.end(), prompt.begin(), prompt.end() - 1).first;
-        const auto matched = static_cast<uint32_t>(end - live_.begin());
+        const auto matched = matching_images(images, static_cast<uint32_t>(end - live_.begin()));
         if (matched == live_.size()) return matched;
         for (auto p = checkpoints_.rbegin(); p != checkpoints_.rend(); ++p)
             if (*p <= matched) return *p;
@@ -154,12 +199,14 @@ class Worker {
     }
 
     template<class Prepare> void begin_resident(Prepare& prepare, const std::string& grid,
-                                                 const char* embeddings, uint32_t resume) {
+                                                 const char* embeddings, uint32_t resume,
+                                                 std::vector<VisionKey> images) {
         const bool restore = resume != 0 && resume != live_.size();
-        require(resume == 0 || (grid.empty() && (resume == live_.size() ||
-                    std::find(checkpoints_.begin(), checkpoints_.end(), resume) != checkpoints_.end())),
+        require(matching_images(images, resume) == resume && (resume == 0 || resume == live_.size() ||
+                    std::find(checkpoints_.begin(), checkpoints_.end(), resume) != checkpoints_.end()),
                 "The two workers disagree about the cached prefix");
         prepare(grid, embeddings, resume, restore);
+        live_images_ = std::move(images);
         live_.resize(resume);
         while (!checkpoints_.empty() && checkpoints_.back() > resume) checkpoints_.pop_back();
         steps_ = resident_reused_ = resume;
@@ -504,7 +551,6 @@ public:
         std::vector<float> handoff(head_ ? prefill.floats(prefill.capacity) : 0);
         std::vector<float> tail_buffer(head_ ? 0 : std::max(prefill.floats(prefill.capacity),
                                                           (window_buf.size() + sizeof(float) - 1) / sizeof(float)));
-        constexpr size_t max_grid = 12 + 64 * 12;
         for (;;) {
             steps_ = resident_reused_ = resident_verified_ = 0;
             prefill_frames_ = prefill_rows_ = 0;
@@ -532,23 +578,25 @@ public:
                 std::string grid;
                 if (!grid_file.empty()) {
                     std::ifstream file(grid_file, std::ios::binary);
-                    char raw[max_grid + 1]{};
+                    char raw[max_vision_grid_bytes + 1]{};
                     file.read(raw, sizeof raw);
                     const auto size = file.gcount();
-                    require(size > 0 && size <= max_grid && file.eof(), "Invalid resident vision grid file");
+                    require(size > 0 && size <= max_vision_grid_bytes && file.eof(), "Invalid resident vision grid file");
                     grid.assign(raw, static_cast<size_t>(size));
                 }
                 StopPolicy policy;
                 uint32_t limit = 0;
                 const auto prompt = read_prompt(limit, &policy, &generation);
                 text = grid.empty();
-                begin_resident(prepare, grid, embeddings.empty() ? nullptr : embeddings.c_str(), text ? reusable(prompt) : 0);
+                auto images = resident_vision_keys(grid, prompt.size());
+                const auto resume = reusable(prompt, images);
+                begin_resident(prepare, grid, embeddings.empty() ? nullptr : embeddings.c_str(), resume, std::move(images));
                 const auto begin = frame(Kind::begin, cut_, steps_, -1, static_cast<uint32_t>(grid.size()));
                 tx_.send(begin, grid.data());
                 check_reply(begin, rx_.receive(nullptr, 0));
                 std::printf("SHM_REQUEST\nSHM_REUSED %u\n", resident_reused_);
                 std::fflush(stdout);
-                if (text && prefill.capacity) {
+                if (prefill.capacity) {
                     int64_t tokens[max_prefill];
                     Header pending{};
                     const auto acknowledge = [&] {
@@ -663,7 +711,7 @@ public:
                 std::printf("SHM_GENERATION %u %u %u %s\n", generated, thought, unsigned(forced), eos ? "eos" : "length");
                 finish_head();
             } else {
-                char raw[max_grid]{};
+                char raw[max_vision_grid_bytes]{};
                 const auto begin = rx_.receive(raw, sizeof raw, INFINITE);
                 require(begin.cut == cut_ && (begin.kind == Kind::begin || begin.kind == Kind::shutdown),
                         "Wrong resident request boundary");
@@ -672,7 +720,8 @@ public:
                     return 0;
                 }
                 text = begin.bytes == 0;
-                begin_resident(prepare, std::string(raw, begin.bytes), nullptr, begin.position);
+                const std::string grid(raw, begin.bytes);
+                begin_resident(prepare, grid, nullptr, begin.position, resident_vision_keys(grid));
                 std::printf("SHM_REQUEST\nSHM_REUSED %u\n", resident_reused_);
                 std::fflush(stdout);
                 tx_.send(frame(Kind::begun, cut_, steps_, -1, 0), nullptr);
@@ -683,12 +732,11 @@ public:
                     require(req.cut == cut_ && req.position == steps_, "Noncontiguous resident position or wrong layer boundary");
                     if (req.kind == Kind::finish) { finish_tail(); break; }
                     if (req.kind == Kind::checkpoint) {
-                        require(text, "Image requests cannot save a text checkpoint");
                         save_checkpoint(save);
                         tx_.send(frame(Kind::checkpointed, cut_, steps_, -1, 0), nullptr);
                     } else if (req.kind == Kind::prefill) {
                         const auto rows = static_cast<uint32_t>(req.input);
-                        require(text && rows <= prefill.capacity && rows < context_ - steps_ && req.bytes == prefill.bytes(rows),
+                        require(rows <= prefill.capacity && rows < context_ - steps_ && req.bytes == prefill.bytes(rows),
                                 "Invalid batched prompt transfer");
                         int64_t tokens[max_prefill];
                         for (uint32_t i = 0; i < rows; ++i) {
@@ -739,7 +787,6 @@ public:
                     }
                 }
             }
-            if (!text) { live_.clear(); checkpoints_.clear(); }
             resident_window_bytes_ = stats.bytes;
             if (stats.windows) std::printf("SHM_SPEC %u %u %u %llu %llu\n", stats.windows, stats.proposed, stats.accepted,
                                           static_cast<unsigned long long>(stats.bytes), static_cast<unsigned long long>(stats.feedback));

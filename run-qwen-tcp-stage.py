@@ -263,7 +263,7 @@ class ResidentStage:
         fields = (str(grid) if grid else '', str(embeddings) if embeddings else '')
         if any(re.search(r'[\r\n\t]', field) for field in fields):
             raise ValueError('An embedding path contains an invalid control character')
-        batched = self.options.prefill_batch and not grid
+        batched = bool(self.options.prefill_batch)
         self.status.update('prefilling', prompt_tokens=len(prompt), prompt_tokens_processed=0 if batched else None,
                            requested_tokens=count, generated_tokens=0, reused=0, drafts_proposed=0, drafts_accepted=0,
                            ttft_ms=None, decode_tokens_s=None)
