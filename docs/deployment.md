@@ -93,4 +93,6 @@ python monitor.py --name "RTX 5070" --bind 192.168.50.10 --port 8765 --allow-cli
 
 1. 第一次先用 `--no-vision --drafting off` 启动，两端就绪后先验证本机，再验证第三台机器的 `/v1/models` 和流式对话。模型保持常驻，后续对话继续请求同一个 API。
 2. 检查监控里的两端显存、RAM、`Expert file reads`、`Prefill` 和 `Cached prefix`。短请求跑通后，再用真实长度和同一会话的追加请求检查续算。开启图片时用 `--vision --prefill-batch 2048`，复用的图像前缀还需匹配图像内容与位置。 [参数与调参](../README.md#cmd-启动和参数)
-3. 更新代码时，两端引擎和桥接使用同一提交构建。已有旧版已打补丁的 `upstream` 时，可以在新目录按快速开始重新构建，并复用原模型、pack 与本机配置。下一次启动时主机会将新的 worker 文件同步给从机。
+3. 升级到 Strata-Tunnel `v0.2.1` 时，用包含两端新版引擎的 Windows 包，或在干净的 Strata `v0.2.23` checkout 上构建两端。已有打过补丁的 `v0.2.22` checkout 时，在新目录按快速开始重新构建。原模型、pack 与本机配置可复用，下一次启动会将新版 worker 文件同步给从机。
+
+遇到 `Resident expert layout failed` 时，先看失败端的 `SHM_CACHE` 和日志里的可用 RAM 上限。如果显存专家已达标、RAM 专家仅差少量，先腾出该机器的 RAM。也可按两端的实际剩余内存，在 `tunnel.json` 根对象把可用 RAM 预留 `ram_headroom_gib` 从默认的 `5` 调到 `4`。两端仍须满足全专家驻留检查。

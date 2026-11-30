@@ -11,6 +11,9 @@ configurable layer splits (`cut`), context/KV settings, per-host expert
 placement, optional vision and DFlash2, a separate monitor, and one-click
 preflight + auto-sizing via `tunnel-doctor.py`.
 
+The Windows workers are built from [Strata v0.2.23](https://github.com/Niko1221/Strata/releases/tag/v0.2.23)
+at `4560d03`, with bridge protocol v9.
+
 Start with `python tunnel-doctor.py` and the [deployment guide](docs/deployment.md)
 for the two host roles, CUDA 13+ runtime checks, SSH/SFTP setup, required ports,
 direct Ethernet, and API access from a third machine.
@@ -48,8 +51,8 @@ python tunnel-doctor.py --simulate --quant q4_k_xl --head-vram-gib 22.5 --head-r
 ```bat
 git clone https://github.com/dongzn2017/Strata-Tunnel.git
 cd Strata-Tunnel
-git clone --branch v0.2.22 https://github.com/Niko1221/Strata.git upstream
-git -C upstream checkout --detach b28ca95e3e6847f2d5e317994f253b66716deeaa
+git clone --branch v0.2.23 https://github.com/Niko1221/Strata.git upstream
+git -C upstream checkout --detach 4560d03793482ef367294cfbd86a4df8d5679e72
 call build-shm-engine.cmd
 call build-shm-engine.cmd sm86
 python -m pip install -r upstream\terminal\requirements.txt
@@ -135,8 +138,8 @@ matches the tested profile. Put the DFlash2 selector pack and its draft
 vocabulary on the 5070.
 
 ```powershell
-git clone --branch v0.2.22 https://github.com/Niko1221/Strata.git upstream
-git -C upstream checkout --detach b28ca95e3e6847f2d5e317994f253b66716deeaa
+git clone --branch v0.2.23 https://github.com/Niko1221/Strata.git upstream
+git -C upstream checkout --detach 4560d03793482ef367294cfbd86a4df8d5679e72
 .\build-shm-engine.cmd
 .\build-shm-engine.cmd sm86
 ```
@@ -434,12 +437,10 @@ same-card reference above:
 ```
 
 The build needs MSVC x64, CMake/Ninja and CUDA with SM120 support. It uses
-`CUDA_PATH` or the local portable CUDA 13.0.1 toolkit, applies the checked-in
-[worker](patches/strata-v0.2.22-shm.patch), [cache](patches/strata-v0.2.22-shm-cache.patch),
-[memory](patches/strata-v0.2.22-shm-memory.patch) and
-[LAN experts](patches/strata-v0.2.22-lan-experts.patch) patches to the pinned local checkout,
-and writes the engine and bridge under `artifacts`. It does not replace the
-installed Strata engine. Subsequent runs only need the PowerShell command.
+`CUDA_PATH` or the local portable CUDA 13.0.1 toolkit, applies the
+[v0.2.23 worker patch](patches/strata-v0.2.23-worker.patch) to the pinned local
+checkout, and writes the engine and bridge under `artifacts`. Subsequent runs
+only need the PowerShell command.
 
 The launcher opens a per-run `Local\StrataTunnel-v1-<id>` namespace with four
 TX/RX mappings, starts two independent `strata.exe` processes on GPU 0, and

@@ -1,10 +1,8 @@
 @echo off
 setlocal
 if /i not "%CD%\"=="%~dp0" (echo Run from %~dp0 & exit /b 2)
-set "PINNED=b28ca95e3e6847f2d5e317994f253b66716deeaa"
-set "PREFILL_PATCH=strata-v0.2.22-shm-prefill.patch"
-set "RESUME_PATCH=strata-v0.2.22-shm-resume.patch"
-set "PATCHES=strata-v0.2.22-shm.patch strata-v0.2.22-shm-cache.patch strata-v0.2.22-shm-memory.patch strata-v0.2.22-lan-experts.patch strata-v0.2.22-shm-fixed-experts.patch strata-v0.2.22-shm-vision.patch strata-v0.2.22-shm-resident.patch %PREFILL_PATCH% %RESUME_PATCH%"
+set "PINNED=4560d03793482ef367294cfbd86a4df8d5679e72"
+set "WORKER_PATCH=strata-v0.2.23-worker.patch"
 set "PATCHED_SOURCES=engine/src/program/generate.cpp engine/src/core/expert_source.cpp engine/src/core/verify.cpp engine/include/strata/core/verify.hpp engine/src/prefill/prefill.cpp engine/include/strata/prefill/prefill.hpp"
 if /i "%~1"=="check-patches" goto :check_patches
 set "CUDA_ARCH=120-real"
@@ -39,26 +37,8 @@ if /i not "%~1"=="configure" if not defined SKIP_BRIDGE_BUILD (
 )
 if /i "%~1"=="bridge-check" exit /b 0
 for /f %%H in ('git -C upstream rev-parse HEAD') do set "UPSTREAM_HEAD=%%H"
-if /i not "%UPSTREAM_HEAD%"=="%PINNED%" (echo Expected the Strata v0.2.22 checkout & exit /b 2)
-git -C upstream apply --reverse --check --recount "%CD%\patches\%RESUME_PATCH%" >nul 2>nul
-if not errorlevel 1 goto :validate_worker_patches
-git -C upstream apply --reverse --check --recount "%CD%\patches\%PREFILL_PATCH%" >nul 2>nul
-if errorlevel 1 (
-	git -C upstream apply --check --recount "%CD%\patches\%PREFILL_PATCH%" >nul 2>nul
-	if not errorlevel 1 (
-		call :apply_patch "%CD%\patches\%PREFILL_PATCH%" || exit /b 1
-	) else (
-		git -C upstream apply --reverse --check --recount "%CD%\patches\strata-v0.2.22-shm-vision.patch" >nul 2>nul
-		if not errorlevel 1 (
-			call :apply_patch "%CD%\patches\strata-v0.2.22-shm-resident.patch" || exit /b 1
-			call :apply_patch "%CD%\patches\%PREFILL_PATCH%" || exit /b 1
-		) else (
-			for %%P in (%PATCHES%) do call :apply_patch "%CD%\patches\%%P" || exit /b 1
-		)
-	)
-)
-call :apply_patch "%CD%\patches\%RESUME_PATCH%" || exit /b 1
-:validate_worker_patches
+if /i not "%UPSTREAM_HEAD%"=="%PINNED%" (echo Expected the pinned Strata v0.2.23 checkout in upstream & exit /b 2)
+call :apply_patch "%CD%\patches\%WORKER_PATCH%" || exit /b 1
 call :check_patches || exit /b 1
 set "CL=/DSTRATA_TUNNEL_WORKER /DSTRATA_TUNNEL_EXPERT_LAN %CL%"
 set "INCLUDE=%CD%;%INCLUDE%"
@@ -83,11 +63,9 @@ mkdir "%CHECKDIR%" || exit /b 1
 set "GIT_INDEX_FILE=%CHECKDIR%\temp-index"
 git -C upstream read-tree %PINNED% || exit /b 1
 git -C upstream checkout-index --prefix="%CHECKDIR:\=/%/" -- %PATCHED_SOURCES% || exit /b 1
-for %%P in (%PATCHES%) do (
-	git -C "%CHECKDIR%" --git-dir="%CD%\upstream\.git" --work-tree="%CHECKDIR%" apply --recount "%CD%\patches\%%P" || exit /b 1
-)
+git -C "%CHECKDIR%" --git-dir="%CD%\upstream\.git" --work-tree="%CHECKDIR%" apply --recount "%CD%\patches\%WORKER_PATCH%" || exit /b 1
 for %%F in (%PATCHED_SOURCES%) do call :check_source %%F || exit /b 1
-echo PASS: the v0.2.22 patches reproduce the worker sources
+echo PASS: the v0.2.23 patch reproduces the worker sources
 exit /b 0
 
 :check_source
