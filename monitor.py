@@ -10,6 +10,7 @@ from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import socket
 import subprocess
@@ -27,6 +28,7 @@ STAGE_FIELDS = (
     'draft', 'ttft_ms', 'decode_tokens_s', 'expert_gpu_slots', 'expert_ram_slots', 'expert_ram_bytes',
     'expert_file_bytes', 'forward_payload_bytes', 'reverse_payload_bytes', 'drafts_proposed', 'drafts_accepted',
     'worker_pid', 'requests_served',
+    'prefill_tokens', 'prefill_tokens_processed', 'prefill_ms', 'prefill_tokens_s', 'experts_on_ssd',
 )
 SAMPLE_SECONDS = 2
 MAX_NODE_BYTES = 64 * 1024
@@ -97,6 +99,107 @@ def stages_in(directory):
         except (OSError, ValueError):
             continue
     return stages
+
+
+HY4_EXPERTS = re.compile(r'experts 4-tier: (\d+) static VRAM .*?, (\d+) in .*? \(([\d.]+) GB\), (\d+) on SSD')
+
+
+class Hy4Stages:
+    """Use Strata's live counters and each Hy4 worker's own residency report."""
+
+    def __init__(self, directory, port, tail_log=None):
+        self.directory = directory
+        profile = json.loads((directory / 'profile.json').read_text(encoding='utf-8'))
+        args = profile['args']
+        self.model = profile['model_name']
+        self.engine_model = Path(args[args.index('--native') + 1]).name
+        self.cut = int(args[args.index('--tunnel-cut') + 1])
+        self.context = int(args[args.index('--max-context') + 1])
+        self.drafter = profile.get('drafting', 'off')
+        self.tail_log = tail_log
+        self.url = f'http://127.0.0.1:{port}/metrics'
+        self.http = build_opener(ProxyHandler({}))
+        self.logs = {}
+        self.data = {}
+        threading.Thread(target=self.poll, name='monitor-hy4', daemon=True).start()
+
+    def residency(self, role, path):
+        previous, offset, stats = self.logs.get(role, (None, 0, {}))
+        if path != previous:
+            offset, stats = 0, {}
+        if path is not None:
+            try:
+                with path.open('rb') as file:
+                    file.seek(offset)
+                    for line in file.read(MAX_NODE_BYTES).splitlines(keepends=True):
+                        if not line.endswith(b'\n'):
+                            break
+                        offset += len(line)
+                        text = line.decode('utf-8', errors='replace')
+                        if 'engine started:' in text:
+                            stats = {}
+                        match = HY4_EXPERTS.search(text)
+                        if match:
+                            gpu, ram, gb, ssd = match.groups()
+                            stats = {'expert_gpu_slots': int(gpu), 'expert_ram_slots': int(ram),
+                                     'expert_ram_bytes': round(float(gb) * 10**9), 'experts_on_ssd': int(ssd)}
+            except OSError:
+                pass
+        self.logs[role] = (path, offset, stats)
+        return stats
+
+    def snapshot(self):
+        data = {}
+        try:
+            with self.http.open(self.url, timeout=1) as response:
+                data = json.loads(response.read(1024 * 1024))
+            engine = data.get('engine', {})
+            if engine.get('arch') != 'hy4flash' or engine.get('model') != self.engine_model:
+                data = {}
+        except (OSError, ValueError):
+            pass
+        live = data.get('live', {})
+        state = live.get('state')
+        live_phase = {'reading': 'prefilling', 'generating': 'decoding', 'idle': 'ready', 'unloaded': 'unloaded'}
+        phase = live_phase.get(state, 'starting')
+        base = {'run_id': self.directory.name, 'model': self.model, 'context_tokens': self.context,
+                'updated_at': time.time(), 'draft': 'off'}
+        head = {**base, 'role': 'head', 'layer_range': [0, self.cut], 'phase': phase, 'draft': self.drafter}
+        tail = {**base, 'role': 'tail', 'layer_range': [self.cut, 42],
+                'phase': 'running' if phase in ('prefilling', 'decoding') else phase}
+        logs = (p for p in self.directory.glob('tail-*.log') if p.stem[5:].isdigit())
+        tail_log = self.tail_log or max(logs, key=lambda p: int(p.stem[5:]), default=None)
+        for stage, path in ((head, self.directory / 'head.log'), (tail, tail_log)):
+            residency = self.residency(stage['role'], path)
+            if state != 'unloaded':
+                stage.update(residency)
+        if phase in ('prefilling', 'decoding'):
+            total = live.get('prompt_total') or live.get('prompt_tokens') or 0
+            reused = min(total, live.get('reused') or 0)
+            seen = live.get('prompt_read') or (total if phase == 'decoding' else reused)
+            head.update(prompt_tokens=total, reused=reused, prefill_tokens=total - reused,
+                        prefill_tokens_processed=max(0, min(seen, total) - reused),
+                        prefill_tokens_s=live.get('prefill_tok_s_mean'), requested_tokens=live.get('max_tokens'),
+                        generated_tokens=live.get('generated') or 0, decode_tokens_s=live.get('tok_s_mean'))
+        elif state == 'idle' and data.get('requests'):
+            last = data['requests'][0]
+            if last.get('gen') == data['engine'].get('gen'):
+                total = last.get('prompt_total') or last.get('prompt_tokens') or 0
+                reused = min(total, last.get('reused') or 0)
+                read = max(0, min(last.get('prompt_tokens') or total, total) - reused)
+                ms, ttft = last.get('prompt_ms'), last.get('first_engine_token_s')
+                head.update(prompt_tokens=total, reused=reused, prefill_tokens=total - reused,
+                            prefill_tokens_processed=read, prefill_ms=ms,
+                            prefill_tokens_s=read * 1000 / ms if ms else None,
+                            generated_tokens=last.get('output_tokens'), decode_tokens_s=last.get('decode_tok_s'),
+                            ttft_ms=ttft * 1000 if ttft is not None else None,
+                            requests_served=data.get('totals', {}).get('requests'))
+        return {'head': head, 'tail': tail}
+
+    def poll(self):
+        while True:
+            self.data = self.snapshot()
+            time.sleep(1)
 
 
 class Node:
@@ -176,7 +279,14 @@ def fetch_peer(peer):
         return {'name': name, 'online': False, 'gpu': None, 'ram': None, 'stages': []}
 
 
-def request_handler(node, peers, allowed, html, ssh_peer=None):
+def request_handler(node, peers, allowed, html, ssh_peer=None, stage_source=None):
+    def snapshot(source, role):
+        data = source.snapshot()
+        if stage_source is not None:
+            stage = stage_source.data.get(role)
+            return {**data, 'stages': [stage] if stage and data['online'] else []}
+        return data
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -200,11 +310,11 @@ def request_handler(node, peers, allowed, html, ssh_peer=None):
             if self.path == '/':
                 self.send_body('text/html; charset=utf-8', html)
             elif self.path == '/api/node' and node is not None:
-                self.send_json(node.snapshot())
+                self.send_json(snapshot(node, 'head'))
             elif self.path == '/api/cluster':
-                nodes = [node.snapshot()] if node is not None else []
+                nodes = [snapshot(node, 'head')] if node is not None else []
                 if ssh_peer is not None:
-                    nodes.append(ssh_peer.snapshot())
+                    nodes.append(snapshot(ssh_peer, 'tail'))
                 if peers:
                     with ThreadPoolExecutor(max_workers=len(peers)) as pool:
                         nodes.extend(pool.map(fetch_peer, peers))
@@ -256,6 +366,9 @@ def main():
     parser.add_argument('--stop-with-stdin', action='store_true', help='stop when the parent closes standard input')
     parser.add_argument('--viewer-only', action='store_true', help='show only the configured peer nodes')
     parser.add_argument('--gpu', type=int, default=0)
+    parser.add_argument('--hy4-dir', type=Path, help='Hy4 run directory with the profile and worker logs')
+    parser.add_argument('--hy4-api-port', type=int, default=8097)
+    parser.add_argument('--hy4-tail-log', type=Path, help='optional accessible tail log from a manual Hy4 worker')
     parser.add_argument('--state-dir', type=Path,
                         default=Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'StrataTunnel/monitor')
     options = parser.parse_args()
@@ -268,8 +381,9 @@ def main():
 
     html = Path(__file__).with_name('monitor-dashboard.html').read_bytes()
     ssh_peer = SshNode(options.ssh_peer_name, options.ssh_connection) if options.ssh_connection else None
+    stages = Hy4Stages(options.hy4_dir, options.hy4_api_port, options.hy4_tail_log) if options.hy4_dir else None
     handler = request_handler(None if options.viewer_only else Node(options), options.peer,
-                              set(options.allow_client), html, ssh_peer)
+                              set(options.allow_client), html, ssh_peer, stages)
     with ThreadingHTTPServer((str(options.bind), options.port), handler) as server:
         if options.stop_with_stdin:
             def stop_at_eof():

@@ -61,7 +61,7 @@
     ? number(used, 1) + ' / ' + number(total, 1) + ' GiB' : '—';
   const percent = (used, total) => total > 0 ? 100 * used / total : 0;
   const phaseNames = {starting: 'Starting', ready: 'Ready', running: 'Running', prefilling: 'Prefilling', decoding: 'Decoding',
-                      verified: 'Verified', complete: 'Completed', failed: 'Failed'};
+                      verified: 'Verified', complete: 'Completed', failed: 'Failed', unloaded: 'Unloaded'};
   function el(tag, cls = '', value = '') {
     const element = document.createElement(tag);
     if (cls) element.className = cls;
@@ -95,10 +95,15 @@
     if (stage.role === 'head') {
       if (Number.isFinite(stage.prompt_tokens)) field(metrics, 'Input / context',
         number(stage.prompt_tokens) + ' / ' + number(stage.context_tokens) + ' tokens');
-      if (stage.phase === 'prefilling' && Number.isFinite(stage.prompt_tokens_processed)) field(metrics, 'Prefill',
-        number(stage.prompt_tokens_processed) + ' / ' + number(stage.prompt_tokens) + ' tokens');
       if (Number.isFinite(stage.reused)) field(metrics, 'Cached prefix', number(stage.reused) + ' tokens');
-      field(metrics, 'Output', number(stage.generated_tokens) + ' / ' + number(stage.requested_tokens) + ' tokens');
+      if (Number.isFinite(stage.prefill_tokens)) field(metrics, 'New prefill',
+        number(stage.prefill_tokens_processed) + ' / ' + number(stage.prefill_tokens) + ' tokens');
+      else if (stage.phase === 'prefilling' && Number.isFinite(stage.prompt_tokens_processed)) field(metrics, 'Prefill',
+        number(stage.prompt_tokens_processed) + ' / ' + number(stage.prompt_tokens) + ' tokens');
+      if (Number.isFinite(stage.prefill_ms)) field(metrics, 'Prefill time', number(stage.prefill_ms / 1000, 3) + ' s');
+      if (Number.isFinite(stage.prefill_tokens_s)) field(metrics, 'Prefill rate', number(stage.prefill_tokens_s, 1) + ' tok/s');
+      if (Number.isFinite(stage.generated_tokens)) field(metrics, 'Output', number(stage.generated_tokens)
+        + (Number.isFinite(stage.requested_tokens) ? ' / ' + number(stage.requested_tokens) : '') + ' tokens');
       field(metrics, 'Decode', Number.isFinite(stage.decode_tokens_s) ? number(stage.decode_tokens_s, 2) + ' tok/s' : '—');
       if (Number.isFinite(stage.ttft_ms)) field(metrics, 'First token', number(stage.ttft_ms / 1000, 2) + ' s');
       if (stage.reasoning_budget_tokens > 0) field(metrics, 'Thinking budget', number(stage.reasoning_budget_tokens) + ' tokens');
@@ -107,8 +112,9 @@
       number(stage.expert_gpu_slots) + ' / ' + number(stage.expert_ram_slots));
     if (Number.isFinite(stage.expert_file_bytes)) field(metrics, 'Expert file reads',
       stage.expert_file_bytes === 0 ? '0 B' : number(stage.expert_file_bytes / 2 ** 20, 1) + ' MiB');
+    if (Number.isFinite(stage.experts_on_ssd)) field(metrics, 'Experts on SSD', number(stage.experts_on_ssd));
     if (stage.draft && stage.draft !== 'off' && stage.role === 'head') {
-      field(metrics, 'Drafter', stage.draft === 'dflash2' ? 'DFlash2' : 'MTP');
+      field(metrics, 'Drafter', ({ dflash2: 'DFlash2', dfly2: 'DFly2', mtp: 'MTP' })[stage.draft] || stage.draft);
       if (Number.isFinite(stage.drafts_proposed)) field(metrics, 'Drafts accepted',
         number(stage.drafts_accepted) + ' / ' + number(stage.drafts_proposed));
     }

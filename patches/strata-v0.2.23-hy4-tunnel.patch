@@ -1,0 +1,1053 @@
+diff --git a/engine/src/hy4flash/run/CMakeLists.txt b/engine/src/hy4flash/run/CMakeLists.txt
+index ae78934..12d7b94 100644
+--- a/engine/src/hy4flash/run/CMakeLists.txt
++++ b/engine/src/hy4flash/run/CMakeLists.txt
+@@ -53,6 +53,12 @@ endif()
+ target_compile_options(strata-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+ target_link_libraries(strata-hy4 PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt Threads::Threads ${_hy4_zstd_target})
+ 
++if(WIN32 AND STRATA_TUNNEL_DIR)
++  target_include_directories(strata-hy4 PRIVATE "${STRATA_TUNNEL_DIR}")
++  target_compile_definitions(strata-hy4 PRIVATE STRATA_HY4_WINDOWS_TUNNEL=1 NOMINMAX WIN32_LEAN_AND_MEAN)
++  target_link_libraries(strata-hy4 PRIVATE ws2_32)
++endif()
++
+ if(STRATA_HY4_DISTRIBUTED)
+   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     message(FATAL_ERROR "Hy4 distributed experts requires Linux CUDA")
+diff --git a/engine/src/hy4flash/run/hy4_dfly2.hip.h b/engine/src/hy4flash/run/hy4_dfly2.hip.h
+index 5133433..7144def 100644
+--- a/engine/src/hy4flash/run/hy4_dfly2.hip.h
++++ b/engine/src/hy4flash/run/hy4_dfly2.hip.h
+@@ -186,7 +186,7 @@ inline double dist_prob_of(const SparseDist& dist, int32_t tok) {
+ constexpr int DFLY_MASK_ID = 120009;
+ constexpr int DFLY_KMAX = 7;
+ constexpr int DFLY_BMAX = DFLY_KMAX + 1;
+-constexpr int DFLY_LAYERS[5] = {25, 29, 33, 37, 41};
++constexpr auto& DFLY_LAYERS = Runner::draft_layers;
+ 
+ // out[0:3072) = rms(a) * wa, out[3072:6144) = rms(b) * wb ; one block of 256 threads
+ __global__ void k_dfly_cat2(const float* __restrict__ a, const float* __restrict__ wa, const float* __restrict__ b, const float* __restrict__ wb, __half* __restrict__ out, float eps) {
+diff --git a/engine/src/hy4flash/run/hy4_gpu_model.hip.h b/engine/src/hy4flash/run/hy4_gpu_model.hip.h
+index 53055df..ece084a 100644
+--- a/engine/src/hy4flash/run/hy4_gpu_model.hip.h
++++ b/engine/src/hy4flash/run/hy4_gpu_model.hip.h
+@@ -142,6 +142,9 @@ struct GpuModel {
+     std::string path;
+     int primary_gpu = 0;
+     int planned_chunk = 2048;
++    int first_layer = 0, end_layer = 0;
++    bool staged() const { return end_layer != 0; }
++    bool owns_layer(int layer) const { return !staged() || (layer >= first_layer && layer < end_layer); }
+     bool has_vision = false;
+     bool draft_enabled = false;
+     double vram_experts_gb_cap = -1.0;  // >= 0: --vram-experts-gb total cap across all selected GPUs (GiB)
+@@ -825,7 +828,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+     const auto& dir = g.rd.expert_directory();
+     const size_t N = dir.size();
+     auto al = [](uint64_t x) { return (x + 4095) & ~4095ull; };
++    constexpr uint8_t foreign = 5;
+     std::vector<uint8_t> tier(N, 1);
++    for (size_t i = 0; i < N; ++i)
++        if (!g.owns_layer(int(i / 512) + 1)) tier[i] = foreign;
+     std::vector<int> owner(N, -1);  // 0 = primary GPU, 1..ng-1 = peer GPU, -1 = host
+     std::vector<uint64_t> off(N, 0);
+     const size_t ng = 1 + g.peer_devs.size();
+@@ -866,6 +872,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+     uint64_t all_al_bytes = 0;
+     size_t max_body_sz = 0;
+     for (size_t i = 0; i < N; ++i) {
++        if (tier[i] == foreign) continue;
+         const uint64_t sz = al(dir[i].body_bytes);
+         all_al_bytes += sz;
+         max_body_sz = std::max<size_t>(max_body_sz, (size_t)sz);
+@@ -909,6 +916,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+         }
+     }
+     dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
++    if (g.staged()) dyn_frac = 0;  // Count each resident expert once, without shadow copies.
+     size_t static_budget = vram_budget;
+     int dyn_slots = 0;
+     size_t dyn_bytes = 0;
+@@ -1060,6 +1068,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+         bool any_placed = false;
+         for (size_t L = 0; L < N / 512; ++L) {
+             size_t i = L * 512 + r;
++            if (tier[i] == foreign) continue;
+             uint64_t sz = al(dir[i].body_bytes);
+             int best_g = -1;
+             if (use_layer_owner) {
+@@ -1094,7 +1103,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+             bool any_placed = false;
+             for (size_t L = 0; L < N / 512; ++L) {
+                 size_t i = L * 512 + r;
+-                if (owner[i] >= 0) continue;
++                if (owner[i] >= 0 || tier[i] == foreign) continue;
+                 uint64_t sz = al(dir[i].body_bytes);
+                 int best_g = -1;
+                 double best_frac = -1.0;
+@@ -1156,6 +1165,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+                     cold_bytes / 1e9);
+         }
+     }
++    if (g.staged() && n_cold) {
++        err = "Hy4 stage needs more RAM/VRAM for all owned experts: " + std::to_string(n_cold) + " would be on SSD";
++        return false;
++    }
+     HCK(hipSetDevice(g.primary_gpu));
+     {
+         const hipError_t se = hipMalloc((void**)&g.d_sec4, vb ? vb : 4096);
+@@ -1257,7 +1270,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+                 if (i >= N) break;
+                 const uint64_t fo = h.sections[4].file_offset + dir[i].body_offset;
+                 const size_t n = dir[i].body_bytes;
+-                if (tier[i] == 2 || tier[i] == 3) continue;  // loaded / read on demand by hy4_cpu_experts
++                if (tier[i] == 2 || tier[i] == 3 || tier[i] == foreign) continue;
+                 if (tier[i] == 1) {
+                     if (f.read_at(fo, hbase + off[i], n) < n) { failed = 1; break; }
+                 } else {
+@@ -1287,6 +1300,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+         const size_t idx = (i / 512) * 512 + e.expert_id;
+         ExpertRef& er = g.experts[idx];
+         er.tier = tier[i];
++        if (tier[i] == foreign) continue;
+         if (tier[i] == 2) { g.cpu_mask[i / 512][e.expert_id] = true; continue; }
+         if (tier[i] == 3) { g.cold_mask[i / 512][e.expert_id] = true; continue; }
+         if (tier[i] == 4) {
+@@ -1320,6 +1334,48 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
+     return true;
+ }
+ 
++inline bool load_stage_trunk(GpuModel& g, const std::string& path, std::string& err) {
++    std::vector<TInfo*> keep;
++    const std::string layer_prefix = "model.layers.";
++    for (auto& [name, tensor] : g.man.T) {
++        if (name.starts_with(layer_prefix)) {
++            if (g.owns_layer(std::atoi(name.c_str() + layer_prefix.size()))) keep.push_back(&tensor);
++        } else if (g.first_layer == 0 && (g.draft_enabled || !name.starts_with("model.dfly_"))) {
++            keep.push_back(&tensor);
++        }
++    }
++    std::sort(keep.begin(), keep.end(), [](const TInfo* a, const TInfo* b) { return a->off < b->off; });
++    struct Range { uint64_t first, end, dest; };
++    std::vector<Range> ranges;
++    for (TInfo* item : keep) {
++        const uint64_t offset = item->off;
++        if (ranges.empty() || offset > ranges.back().end + 4096) {
++            const uint64_t next = ranges.empty() ? 0 : ranges.back().dest + ranges.back().end - ranges.back().first;
++            ranges.push_back({offset & ~4095ull, offset, (next + 4095) & ~4095ull});
++        }
++        auto& span = ranges.back();
++        span.end = std::max(span.end, offset + item->bytes);
++        item->off = span.dest + offset - span.first;
++    }
++    if (ranges.empty()) { err = "empty Hy4 stage trunk"; return false; }
++    const auto& last = ranges.back();
++    g.trunk_bytes = last.dest + last.end - last.first;
++    if (hipMalloc((void**)&g.d_trunk, g.trunk_bytes) != hipSuccess) {
++        err = "could not allocate the Hy4 stage trunk";
++        return false;
++    }
++    const uint64_t section = g.rd.header().sections[1].file_offset;
++    for (const auto& span : ranges) {
++        double elapsed = 0;
++        stream_to_device(path, section + span.first, span.end - span.first,
++                         g.d_trunk + span.dest, &elapsed, "stage trunk");
++        g.t_load_trunk += elapsed;
++    }
++    fprintf(stderr, "[hy4 split] layers %d..%d, compact trunk %.2f GB\n",
++            g.first_layer, g.end_layer - 1, g.trunk_bytes / 1e9);
++    return true;
++}
++
+ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_experts) {
+     std::string err;
+     g.path = path;
+@@ -1337,6 +1393,9 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
+     const uint64_t trunk_al = (g.trunk_bytes + 4095) & ~4095ull;
+     size_t fr0 = 0, tot0 = 0;
+     gpu_mem_avail(fr0, tot0);
++    if (g.staged()) {
++        if (!load_stage_trunk(g, path, err)) { fprintf(stderr, "trunk: %s\n", err.c_str()); return false; }
++    } else {
+ #if !HY4_CUDA
+     // On UMA / iGPU (780M gfx1103, 890M gfx1150, Strix Halo gfx1151) with a small BIOS carveout (512 MB - 4 GB),
+     // automatically allocate trunk & experts via hipHostMallocCoherent | hipHostMallocMapped when carveout VRAM is too small.
+@@ -1448,6 +1507,7 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
+             }
+         }
+ #endif
++    }
+     }
+     if (!g.rd.read_section(2, g.seed, err)) {
+         fprintf(stderr, "sec2: %s\n", err.c_str());
+@@ -1465,6 +1525,11 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
+     }
+ #endif
+     const auto& dir = g.rd.expert_directory();
++    if (g.staged()) {
++        g.sec4_bytes = 0;
++        for (size_t i = 0; i < dir.size(); ++i)
++            if (g.owns_layer(int(i / 512) + 1)) g.sec4_bytes += (dir[i].body_bytes + 4095ull) & ~4095ull;
++    }
+     g.experts.assign(41 * 512, ExpertRef{0, 0, 0, 0});
+     g.expert_rank.assign(41 * 512, 511);
+     for (size_t i = 0; i < dir.size(); ++i) {
+@@ -1489,7 +1554,7 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
+         }
+         const uint64_t sec4_al = (g.sec4_bytes + 4095) & ~4095ull;
+         bool loaded_full = false;
+-        if (g.peer_devs.empty() && budget >= (double)sec4_al) {
++        if (!g.staged() && g.peer_devs.empty() && budget >= (double)sec4_al) {
+ #if !HY4_CUDA
+             if (gpu_is_uma()) {
+                 uint8_t* hp = nullptr;
+diff --git a/engine/src/hy4flash/run/hy4_graph.hip.h b/engine/src/hy4flash/run/hy4_graph.hip.h
+index bccfcaa..3530a8c 100644
+--- a/engine/src/hy4flash/run/hy4_graph.hip.h
++++ b/engine/src/hy4flash/run/hy4_graph.hip.h
+@@ -1,6 +1,9 @@
+ // hy4_graph.hip.h - the 42-layer hy_v4_flash forward on gfx1151 (HIP): chunked prefill + decode, KV fp16, absorbed MLA, LatentMoE.
+ // Built from: skgemm (linear_h / linear_f32), skmoe (moe_experts), mla_attn (mla_*), hy4_kernels (norms, iHC, router, engram), hy4_engram (hash + page reads).
+ #pragma once
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++#include "hy4_layer_tunnel.h"
++#endif
+ #include "hy4_gpu.h"
+ 
+ #include <algorithm>
+@@ -145,6 +148,12 @@ struct TreeSpec {
+ class Runner {
+ public:
+     GpuModel& g;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++    LayerClient* layer_client = nullptr;
++    std::vector<float> layer_activation;
++    std::vector<uint8_t> layer_delta;
++    bool layer_prefill_pipeline = false;
++#endif
+     const Cfg& c;
+     int max_ctx, Tc;
+     hipStream_t st = nullptr;
+@@ -236,7 +245,11 @@ public:
+     int32_t *dkeys[5] = {}, *dnkc[5] = {};  // [16][index_topk], [16]
+     int cap_p0 = -1, cap_rows = 0;
+     bool cap_list[5] = {};
+-    static int dfly_slot(int il) { return il == 25 ? 0 : il == 29 ? 1 : il == 33 ? 2 : il == 37 ? 3 : il == 41 ? 4 : -1; }
++    static constexpr int draft_layers[5] = {25, 29, 33, 37, 41};
++    static int dfly_slot(int il) {
++        for (int d = 0; d < 5; ++d) if (draft_layers[d] == il) return d;
++        return -1;
++    }
+     void dfly_capture_alloc() {
+         for (int d = 0; d < 5; ++d) {
+             if (!dkeys[d]) {
+@@ -259,6 +272,67 @@ public:
+         }
+     }
+ 
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++    LayerDraftLayout layer_draft_layout() const {
++        uint32_t mask = 0;
++        const int cut = g.first_layer == 0 ? g.end_layer : g.first_layer;
++        for (int d = 0; d < 5; ++d) if (draft_layers[d] >= cut) mask |= 1u << d;
++        return {mask, uint32_t(kv_q8 ? MLA_ROW_Q8_BYTES : 576 * sizeof(__half)), uint32_t(index_topk)};
++    }
++
++    void transfer_layer_draft(const LayerDraftLayout& layout, int p0, int T, LayerRows result,
++                              std::vector<uint8_t>& delta, bool exporting) {
++        if (delta.empty()) return;
++        const int captured = result == verify_rows ? T : result == last_row ? 1 : 0;
++        const int capture_total = std::min(T, 16);
++        const int first = capture_total - captured;
++        constexpr size_t word = sizeof(uint32_t);
++        if (captured && !exporting) {
++            cap_p0 = p0 + T - capture_total;
++            cap_rows = capture_total;
++        }
++        size_t offset = 0;
++        const auto copy = [&](void* device, size_t bytes, bool active = true) {
++            auto* host = delta.data() + offset;
++            if (active) {
++                if (exporting) HCK(hipMemcpyAsync(host, device, bytes, hipMemcpyDeviceToHost, st));
++                else HCK(hipMemcpyAsync(device, host, bytes, hipMemcpyHostToDevice, st));
++            }
++            offset += bytes;
++        };
++        for (int d = 0; d < 5; ++d) {
++            if (!(layout.mask & (1u << d))) continue;
++            auto* kv = reinterpret_cast<uint8_t*>(kcache[draft_layers[d]]);
++            copy(kv + size_t(p0) * layout.row_bytes, size_t(T) * layout.row_bytes);
++            if (!captured) continue;
++            uint32_t list = cap_list[d];
++            if (exporting) std::memcpy(delta.data() + offset, &list, word);
++            else {
++                std::memcpy(&list, delta.data() + offset, word);
++                cap_list[d] = list != 0;
++            }
++            offset += word;
++            copy(dnkc[d] + first, captured * word, list != 0);
++            copy(dkeys[d] + size_t(first) * index_topk, size_t(captured) * index_topk * word, list != 0);
++        }
++        HCK(hipStreamSynchronize(st));
++    }
++
++    int finish_layer_block() {
++        const auto reply = layer_client->receive(layer_activation, layer_delta);
++        const int rows = static_cast<int>(reply.rows);
++        const auto result = LayerRows(reply.flags);
++        if (result != no_rows) {
++            const size_t first = result == last_row ? size_t(rows - 1) * activation_width : 0;
++            const size_t width = result == last_row ? activation_width : size_t(rows) * activation_width;
++            HCK(hipMemcpyAsync(x + first, layer_activation.data() + first, width * sizeof(float), hipMemcpyHostToDevice, st));
++        }
++        transfer_layer_draft(layer_client->draft(), reply.position, rows, result, layer_delta, false);
++        if (result != no_rows && layer_delta.empty()) HCK(hipStreamSynchronize(st));
++        return reply.position + rows;
++    }
++#endif
++
+     // hybrid placement: tier-2 experts live in host RAM and are computed by hy4_cpu_experts while the GPU runs the shared experts and the VRAM-resident experts
+     CpuExperts cpu;
+     bool hyb = false, has_cold = false;
+@@ -1388,6 +1462,7 @@ public:
+         HCK(hipMemset(moe_ws_dec, 0, moe_ws_bytes(8)));  // the one-token expert kernels keep their column tickets in the (otherwise unused) `fill` table of the workspace
+         if (engram_ready && emeta.layers.size() >= 4) {
+             for (int mo = 0; mo < 4; ++mo) {
++                if (!g.owns_layer(emeta.layers[mo])) continue;
+                 const std::string p = L(emeta.layers[mo]) + ".engram_layer";
+                 const void* W[5];
+                 float* Y[5];
+@@ -1409,6 +1484,7 @@ public:
+         // Fuse same-input, same-format projections for decode/verify (T <= 8): q_a+kv_a+linear_gate, shared gate+up, L0 gate+up
+         lm_attn.resize(c.n_layers);
+         for (int il = 0; il < c.n_layers; ++il) {
++            if (!g.owns_layer(il)) continue;
+             const std::string pa = L(il) + ".self_attn";
+             const std::string nms[3] = {pa + ".q_a_proj.weight", pa + ".kv_a_proj_with_mqa.weight", pa + ".linear_gate.weight"};
+             const void* W[3]; float* Y[3] = {F1, F1 + 8192, F3_dec}; int N[3];
+@@ -1423,6 +1499,7 @@ public:
+         }
+         lm_sh.resize(c.n_layers > 1 ? c.n_layers - 1 : 0);
+         for (int il = 1; il < c.n_layers; ++il) {
++            if (!g.owns_layer(il)) continue;
+             const std::string pm = L(il) + ".mlp";
+             const TInfo& t0 = ti(pm + ".shared_experts.gate_proj.weight");
+             const TInfo& t1 = ti(pm + ".shared_experts.up_proj.weight");
+@@ -1433,7 +1510,7 @@ public:
+                 lm_sh[il - 1] = linear_multi_build(t0.fmt, (int)t0.cols(), 2, W, Y, N);
+             }
+         }
+-        {
++        if (g.owns_layer(0)) {
+             const std::string pm0 = L(0) + ".mlp";
+             const TInfo& t0 = ti(pm0 + ".gate_proj.weight");
+             const TInfo& t1 = ti(pm0 + ".up_proj.weight");
+@@ -1690,6 +1767,9 @@ public:
+         }
+         for (int mo = 0; mo < 4; ++mo) {
+             int il = emeta.layers[mo];
++            d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * 100);
++            d_evalid[mo] = dalloc<uint8_t>((size_t)Tc * 16);
++            if (!g.owns_layer(il)) continue;
+             std::string p = L(il) + ".engram_layer";
+             EngramDev& e = eng_dev[mo];
+             e.lnw = dalloc<float>(16 * 96);
+@@ -1711,13 +1791,11 @@ public:
+             }
+             HCK(hipMemcpy(e.kvb + 4 * HID, tw(p + ".value_proj.bias"), HID * 4, hipMemcpyDeviceToDevice));
+             HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
+-            d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * 100);
+-            d_evalid[mo] = dalloc<uint8_t>((size_t)Tc * 16);
+         }
+         er_h = dalloc<__half>((size_t)Tc * 1536);
+         ep_alloc();
+         if (hyb) vcache_init();
+-        if (hyb && (!getenv("HY4_PF_STREAM") || atoi(getenv("HY4_PF_STREAM")) != 0)) pf_init();  // last: the scratch takes what the other buffers left
++        if (hyb && !g.staged() && (!getenv("HY4_PF_STREAM") || atoi(getenv("HY4_PF_STREAM")) != 0)) pf_init();  // last: the scratch takes what the other buffers left
+         tune_init();
+ #if HY4_CUDA
+         skd::cublas_pf().ensure(st);
+@@ -1805,6 +1883,20 @@ public:
+             else engram_hash(emeta, mo, tok_all, p0, p0 + T, dst_ids, dst_val);
+             if (vis && e->tree.M == 0) vis->mask_engram(dst_val, p0, T);
+         };
++        if (g.staged()) {
++            const size_t per = (size_t)T * 16;
++            std::vector<uint64_t> ids(per);
++            for (int mo = 0; mo < 4; ++mo) {
++                if (!g.owns_layer(emeta.layers[mo])) continue;
++                hash_mo(mo, ids.data(), e->valid + (size_t)mo * Tc * 16);
++                if (!eio.fetch_raw(ids.data(), ids.size(), e->raw + (size_t)mo * Tc * 16 * 100, err)) {
++                    e->ok = false;
++                    e->err = err;
++                    return;
++                }
++            }
++            return;
++        }
+         if (e->staged) {  // module 0 first (published through pm0 for Layer 1), then modules 1..3 overlapped with Layers 1..10
+             const size_t per = (size_t)T * 16;
+             if (T <= 8) {
+@@ -1869,7 +1961,7 @@ public:
+         e.p0 = p0;
+         e.T = T;
+         e.pending = true;
+-        e.staged = true;
++        e.staged = !g.staged();
+         e.ok_rest = true;
+         e.tree = tree ? *tree : TreeSpec{};
+         if (e.staged) {
+@@ -1879,6 +1971,13 @@ public:
+         e.fut = std::async(std::launch::async, [this, &e, tok_all, p0, T]() { ep_compute(&e, tok_all, p0, T); });
+         ep_next ^= 1;
+     }
++    void discard_engram_prefetch() {
++        for (auto& slot : ep) {
++            if (!slot.pending) continue;
++            if (slot.fut.valid()) slot.fut.wait();
++            slot.pending = false;
++        }
++    }
+     bool engram_prep(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
+         double t0 = now_s();
+         EPrep* e = nullptr;
+@@ -1917,6 +2016,7 @@ public:
+             return false;
+         }
+         for (int mo = 0; mo < 4; ++mo) {
++            if (!g.owns_layer(emeta.layers[mo])) continue;
+             HCK(hipMemcpyAsync(d_eraw[mo], e->raw + (size_t)mo * Tc * 16 * 100, (size_t)T * 16 * 100, hipMemcpyHostToDevice, st));
+             HCK(hipMemcpyAsync(d_evalid[mo], e->valid + (size_t)mo * Tc * 16, (size_t)T * 16, hipMemcpyHostToDevice, st));
+         }
+@@ -3394,7 +3494,8 @@ public:
+         return true;
+     }
+ #endif
+-    bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
++    bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr,
++                       const float* stage_input = nullptr, bool last_stage_row = true, bool verify_stage_rows = false) {
+         if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) kv_grow_to(p0 + T + 16);
+         if (T <= 8 && vcache_nslots > 0) {
+             vcache_decay_step(T);
+@@ -3406,14 +3507,19 @@ public:
+ #ifdef STRATA_HY4_DISTRIBUTED
+         cg_remote_hyb = (remote_experts != nullptr && hyb);
+ #endif
+-        if (cuda_graph_on && !cg_remote_hyb && T <= 8 && !dump && !prof && !prof2 && !(!is_tree && vis && vis->needs_fix(p0, T)))
++        if (!g.staged() && cuda_graph_on && !cg_remote_hyb && T <= 8 && !dump && !prof && !prof2 && !(!is_tree && vis && vis->needs_fix(p0, T)))
+             return forward_chunk_graph(tok_all, p0, T, err, tree);
+ #endif
+         HCK(hipMemcpyAsync(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4, hipMemcpyHostToDevice, st));
+-        hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
++        if (stage_input) {
++            HCK(hipMemcpyAsync(x, stage_input, size_t(T) * 4 * HID * sizeof(float), hipMemcpyHostToDevice, st));
++        } else {
++            hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
++        }
+         if (!is_tree && vis) vis->embed(st, x, p0, T);  // HY4-VISION hook: image rows replace the embeddings of the image-pad tokens
+-        const bool defer_eng = engram_ready;
+-        const bool pf_pipe = pf_active(T) && !pf_use_gather(T);
++        if (g.staged() && engram_ready && (!engram_prep(tok_all, p0, T, err) || !engram_prep_rest(err))) return false;
++        const bool defer_eng = engram_ready && !g.staged();
++        const bool pf_pipe = !g.staged() && pf_active(T) && !pf_use_gather(T);
+         if (pf_pipe) pf_begin_chunk();
+         if (defer_eng) {
+             bool already = false;
+@@ -3425,7 +3531,7 @@ public:
+                 if (T <= 8) t_eng_issue += now_s() - t_pf0;
+             }
+         }
+-        for (int il = 0; il < c.n_layers; ++il) {
++        for (int il = g.first_layer; il < (g.staged() ? g.end_layer : c.n_layers); ++il) {
+             if (defer_eng && il == emeta.layers[0]) { double tq = now_s(); if (!engram_prep(tok_all, p0, T, err, tree)) return false; if (T <= 8) { t_eng_prep += now_s() - tq; ++n_eng_dec; } }
+             if (defer_eng && il == emeta.layers[1]) {
+                 double tq = now_s();
+@@ -3455,6 +3561,21 @@ public:
+             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
+         }
+         if (T >= 16 && vcache_nslots > 0 && !vcache_frozen) vcache_rebalance_prefill();
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++        if (layer_client) {
++            try {
++                // The prior send has consumed the host buffer. Compute this block before waiting for its ack.
++                if (layer_client->pending()) finish_layer_block();
++                layer_activation.resize(size_t(T) * activation_width);
++                HCK(hipMemcpyAsync(layer_activation.data(), x, layer_activation.size() * sizeof(float), hipMemcpyDeviceToHost, st));
++                HCK(hipStreamSynchronize(st));
++                const auto result = verify_stage_rows ? verify_rows : last_stage_row ? last_row : no_rows;
++                layer_client->submit(tok_all, p0, T, layer_activation, result);
++                if (!layer_prefill_pipeline || result != no_rows) finish_layer_block();
++            }
++            catch (const std::exception& e) { err = e.what(); return false; }
++        }
++#endif
+         return true;
+     }
+     bool prof = false;
+diff --git a/engine/src/hy4flash/run/hy4_layer_tunnel.h b/engine/src/hy4flash/run/hy4_layer_tunnel.h
+new file mode 100644
+index 0000000..c833342
+--- /dev/null
++++ b/engine/src/hy4flash/run/hy4_layer_tunnel.h
+@@ -0,0 +1,190 @@
++#pragma once
++#include "tcp_channel.hpp"
++#include <array>
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace hy4 {
++
++struct LayerFrame {
++    uint32_t magic = 0x334c3448;  // H4L3
++    uint32_t kind = 0, cut = 0, position = 0, rows = 0, flags = 0;
++};
++static_assert(sizeof(LayerFrame) == 24);
++constexpr uint32_t layer_hello = 1, layer_accept = 2, layer_forward = 3, layer_output = 4, layer_stop = 5;
++constexpr uint32_t layer_rewind = 6, layer_checkpoint = 7, layer_confirm = 8;
++constexpr uint32_t layer_commit = 9;
++constexpr int layer_draft_verify_limit = 8;
++enum LayerRows : uint32_t { no_rows, last_row, verify_rows };
++constexpr size_t activation_width = 4 * 3072;  // four residual streams, FP32
++using ModelDigest = std::array<uint8_t, 32>;
++
++struct LayerDraftLayout {
++    uint32_t mask = 0, row_bytes = 0, index_topk = 0;
++    bool operator==(const LayerDraftLayout&) const = default;
++
++    size_t bytes(int rows, LayerRows result) const {
++        if (!mask) return 0;
++        size_t layers = 0;
++        for (int d = 0; d < 5; ++d) layers += (mask >> d) & 1;
++        const int captured = result == verify_rows ? rows : result == last_row ? 1 : 0;
++        return layers * (rows * size_t(row_bytes) +
++            (captured ? sizeof(uint32_t) * (1 + captured * (1 + size_t(index_topk))) : 0));
++    }
++};
++static_assert(sizeof(LayerDraftLayout) == 12);
++
++inline LayerFrame read_layer_frame(const strata_tunnel::TcpSocket& wire, int cut) {
++    LayerFrame frame;
++    wire.receive_bytes(&frame, sizeof frame);
++    strata_tunnel::require(frame.magic == LayerFrame{}.magic && frame.cut == static_cast<uint32_t>(cut),
++                           "Wrong Hy4 layer protocol or cut");
++    return frame;
++}
++
++inline void send_layer_frame(const strata_tunnel::TcpSocket& wire, uint32_t kind, int cut, int pos=0, int rows=0, uint32_t flags=0) {
++    const LayerFrame frame{LayerFrame{}.magic, kind, static_cast<uint32_t>(cut),
++                           static_cast<uint32_t>(pos), static_cast<uint32_t>(rows), flags};
++    wire.send_bytes(&frame, sizeof frame);
++}
++
++class LayerClient {
++    strata_tunnel::Winsock winsock_;
++    strata_tunnel::TcpSocket wire_;
++    int cut_;
++    LayerDraftLayout draft_;
++    LayerFrame pending_{};
++
++public:
++    LayerClient(const char* ip, int port, int cut, int ctx, int chunk, const ModelDigest& identity,
++                LayerDraftLayout draft) : cut_(cut), draft_(draft) {
++        wire_.connect(ip, static_cast<uint16_t>(port));
++        wire_.configure();
++        send_layer_frame(wire_, layer_hello, cut_, ctx, chunk, draft.row_bytes != 0);
++        wire_.send_bytes(identity.data(), identity.size());
++        wire_.send_bytes(&draft_, sizeof draft_);
++        const auto ack = read_layer_frame(wire_, cut_);
++        strata_tunnel::require(ack.kind == layer_accept, "Hy4 tail rejected the session");
++    }
++
++    ~LayerClient() {
++        if (!pending()) try { send_layer_frame(wire_, layer_stop, cut_); } catch (...) {}
++    }
++
++    bool pending() const { return pending_.kind != 0; }
++    const LayerDraftLayout& draft() const { return draft_; }
++
++    void submit(const int32_t* tokens, int pos, int rows, const std::vector<float>& activation, LayerRows result) {
++        strata_tunnel::require(!pending(), "Previous Hy4 layer block is still pending");
++        pending_ = {LayerFrame{}.magic, layer_forward, uint32_t(cut_), uint32_t(pos), uint32_t(rows), result};
++        send_layer_frame(wire_, layer_forward, cut_, pos, rows, result);
++        wire_.send_bytes(tokens + pos, size_t(rows) * sizeof(int32_t));
++        const size_t bytes = size_t(rows) * activation_width * sizeof(float);
++        wire_.send_bytes(activation.data(), bytes);
++    }
++
++    LayerFrame receive(std::vector<float>& activation, std::vector<uint8_t>& delta) {
++        strata_tunnel::require(pending(), "No Hy4 layer block to acknowledge");
++        const auto reply = read_layer_frame(wire_, cut_);
++        strata_tunnel::require(reply.kind == layer_output && reply.position == pending_.position &&
++                               reply.rows == pending_.rows && reply.flags == pending_.flags,
++                               "Wrong Hy4 layer output boundary");
++        if (reply.flags == last_row)
++            wire_.receive_bytes(activation.data() + size_t(reply.rows - 1) * activation_width, activation_width * sizeof(float));
++        if (reply.flags == verify_rows)
++            wire_.receive_bytes(activation.data(), size_t(reply.rows) * activation_width * sizeof(float));
++        delta.resize(draft_.bytes(reply.rows, LayerRows(reply.flags)));
++        if (!delta.empty()) wire_.receive_bytes(delta.data(), delta.size());
++        pending_ = {};
++        return reply;
++    }
++
++    void kv_control(uint32_t kind, int pos, bool restore = false) {
++        strata_tunnel::require(!pending(), "Hy4 KV command with a layer block in flight");
++        send_layer_frame(wire_, kind, cut_, pos, 0, restore);
++        const auto ack = read_layer_frame(wire_, cut_);
++        strata_tunnel::require(ack.kind == layer_confirm && ack.position == static_cast<uint32_t>(pos) &&
++                               ack.rows == kind && ack.flags == uint32_t(restore), "Wrong Hy4 KV acknowledgement");
++    }
++};
++
++template<class Forward, class Cache>
++void serve_layers(const char* ip, int port, int cut, int ctx, int chunk, const ModelDigest& identity,
++                  LayerDraftLayout supported_draft, Forward forward, Cache& cache) {
++    strata_tunnel::Winsock winsock;
++    strata_tunnel::TcpSocket listener;
++    listener.listen(ip, static_cast<uint16_t>(port));
++    fprintf(stderr, "[hy4 split] tail listening %s:%d\n", ip, port);
++    fflush(stderr);
++    auto wire = listener.accept();
++    wire.configure();
++    const auto start = read_layer_frame(wire, cut);
++    ModelDigest other{};
++    wire.receive_bytes(other.data(), other.size());
++    LayerDraftLayout draft{};
++    wire.receive_bytes(&draft, sizeof draft);
++    strata_tunnel::require(start.kind == layer_hello && start.position == static_cast<uint32_t>(ctx) &&
++                           start.rows > 0 && start.rows <= static_cast<uint32_t>(chunk) && other == identity &&
++                           ((start.flags == 0 && draft == LayerDraftLayout{}) ||
++                            (start.flags == 1 && draft == supported_draft)),
++                           "Hy4 split model, context, chunk or DFly2 layout mismatch");
++    send_layer_frame(wire, layer_accept, cut);
++    wire.receive_timeout(0);
++    std::vector<int32_t> tokens(ctx);
++    std::vector<float> activation(size_t(chunk) * activation_width);
++    std::vector<uint8_t> delta;
++    uint32_t next = 0;
++    uint32_t verification_start = 0;
++    bool verifying = false;
++    for (;;) {
++        const auto frame = read_layer_frame(wire, cut);
++        if (frame.kind == layer_stop) return;
++        if (frame.kind == layer_commit) {
++            strata_tunnel::require(verifying && frame.flags == 0 && frame.rows == 0 &&
++                                   frame.position > verification_start && frame.position <= next,
++                                   "Invalid Hy4 draft commit");
++            next = frame.position;
++            verifying = false;
++            send_layer_frame(wire, layer_confirm, cut, next, layer_commit);
++            continue;
++        }
++        strata_tunnel::require(!verifying, "Hy4 draft verification has no committed prefix");
++        if (frame.kind == layer_checkpoint || frame.kind == layer_rewind) {
++            strata_tunnel::require(frame.rows == 0 && frame.flags <= 1 && frame.position > 0 && frame.position <= next,
++                                   "Invalid Hy4 KV command");
++            if (frame.kind == layer_checkpoint) {
++                strata_tunnel::require(frame.position == next && !frame.flags, "Invalid Hy4 checkpoint position");
++                cache.capture(next);
++            } else {
++                cache.rewind(next, frame.position, frame.flags != 0);
++                next = frame.position;
++            }
++            send_layer_frame(wire, layer_confirm, cut, frame.position, frame.kind, frame.flags);
++            continue;
++        }
++        strata_tunnel::require(frame.kind == layer_forward && frame.rows > 0 && frame.rows <= static_cast<uint32_t>(chunk) &&
++                               frame.flags <= verify_rows && frame.rows <= static_cast<uint32_t>(ctx) &&
++                               (frame.flags != verify_rows || (start.flags && frame.rows <= layer_draft_verify_limit)) &&
++                               frame.position <= static_cast<uint32_t>(ctx) - frame.rows &&
++                               (frame.position == 0 || frame.position == next), "Invalid Hy4 layer position or block size");
++        if (frame.position == 0) cache.reset();
++        const size_t bytes = size_t(frame.rows) * activation_width * sizeof(float);
++        wire.receive_bytes(tokens.data() + frame.position, size_t(frame.rows) * sizeof(int32_t));
++        wire.receive_bytes(activation.data(), bytes);
++        const auto result = LayerRows(frame.flags);
++        delta.resize(draft.bytes(frame.rows, result));
++        forward(tokens.data(), frame.position, frame.rows, activation, result, draft, delta);
++        send_layer_frame(wire, layer_output, cut, frame.position, frame.rows, frame.flags);
++        if (result == last_row) wire.send_bytes(activation.data() + size_t(frame.rows - 1) * activation_width,
++                                               activation_width * sizeof(float));
++        if (result == verify_rows) wire.send_bytes(activation.data(), bytes);
++        if (!delta.empty()) wire.send_bytes(delta.data(), delta.size());
++        verifying = result == verify_rows;
++        verification_start = frame.position;
++        next = frame.position + frame.rows;
++    }
++}
++
++}  // namespace hy4
+diff --git a/engine/src/hy4flash/run/hy4_main.hip.cpp b/engine/src/hy4flash/run/hy4_main.hip.cpp
+index d4ff3d8..b330284 100644
+--- a/engine/src/hy4flash/run/hy4_main.hip.cpp
++++ b/engine/src/hy4flash/run/hy4_main.hip.cpp
+@@ -355,6 +355,10 @@ int main(int argc, char** argv) {
+     std::string model, engram, tok_path, out_dir = ".", vision_path, dfly_override;
+     std::vector<std::string> image_files;
+     std::string info_file;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++    std::string tunnel_role, tunnel_ip;
++    int tunnel_cut = 0, tunnel_port = 55009;
++#endif
+     int64_t image_max_pixels = 4194304;
+     bool load_only = false, dump = false, save_logits = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false;
+     int gen = 0, max_ctx = 0, chunk = 0 /* 0: auto from the card */, index_topk = 2048;
+@@ -403,6 +407,12 @@ int main(int argc, char** argv) {
+             return export_tokenizer(f, nxt());
+         }
+         if (a == "--serve") serve = true;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++        else if (a == "--tunnel-role") tunnel_role = nxt();
++        else if (a == "--tunnel-ip") tunnel_ip = nxt();
++        else if (a == "--tunnel-port") tunnel_port = atoi(nxt().c_str());
++        else if (a == "--tunnel-cut") tunnel_cut = atoi(nxt().c_str());
++#endif
+ #ifdef STRATA_HY4_DISTRIBUTED
+         else if (a == "--mpi-experts") mpi_experts = true;
+ #endif
+@@ -608,6 +618,12 @@ int main(int argc, char** argv) {
+         so.vram_experts_gb = vram_experts_gb;
+         so.ram_experts_gb = ram_experts_gb;
+         so.layer_split = layer_split;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++        so.tunnel_role = tunnel_role;
++        so.tunnel_ip = tunnel_ip;
++        so.tunnel_cut = tunnel_cut;
++        so.tunnel_port = tunnel_port;
++#endif
+ #ifdef STRATA_HY4_DISTRIBUTED
+         if (mpi_experts) {
+             try {
+diff --git a/engine/src/hy4flash/run/hy4_serve.hip.h b/engine/src/hy4flash/run/hy4_serve.hip.h
+index 36f84bd..52466ac 100644
+--- a/engine/src/hy4flash/run/hy4_serve.hip.h
++++ b/engine/src/hy4flash/run/hy4_serve.hip.h
+@@ -9,8 +9,8 @@
+ //   stdin, any time:         STOP (end the running request at the next token / chunk boundary: DONE ... cancel)   QUIT (or EOF: free the GPU and exit)
+ //
+ // Only protocol lines go to stdout; everything else goes to stderr. v1 keeps no session between requests (each GEN reads its whole prompt) unless --session-reuse 1: then a
+-// prompt that extends the tokens whose KV is resident exactly (no rollback) reads only the rest and says RESUME n. Rollback to a shorter common prefix is not attempted (the SWA ring
+-// and the IndexPool's pooled groups would need the care the design note describes); that case resets and reads everything.
++// prompt that extends the tokens whose KV is resident reads only the rest and says RESUME n. The Windows layer tunnel can also rewind
++// its live state or its last prompt-end sliding-window snapshot, using the same positions on both workers.
+ //
+ // Written against Runner's committed API (init, forward_chunk, head, logits, d_argmax, prefetch_engram, eio); no kernel is touched.
+ #pragma once
+@@ -61,11 +61,70 @@ struct ServeOpts {
+     double vram_experts_gb = -1.0;
+     double ram_experts_gb = -1.0;
+     std::string layer_split;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++    std::string tunnel_role, tunnel_ip;
++    int tunnel_cut = 0, tunnel_port = 55009;
++#endif
+ #ifdef STRATA_HY4_DISTRIBUTED
+     RemoteExperts* remote_experts = nullptr;
+ #endif
+ };
+ 
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++class LayerRingCheckpoint {
++    Runner& runner_;
++    uint8_t* snapshot_ = nullptr;
++    int pos_ = -1;
++
++    void copy(bool restore) {
++        const size_t bytes = mla_cache_bytes(runner_.ring, runner_.kv_q8);
++        size_t offset = 0;
++        for (int layer = runner_.g.first_layer; layer < runner_.g.end_layer; ++layer) {
++            if (!runner_.c.is_swa[layer]) continue;
++            auto* live = reinterpret_cast<uint8_t*>(runner_.kcache[layer]);
++            auto* saved = snapshot_ + offset;
++            HCK(hipMemcpyAsync(restore ? live : saved, restore ? saved : live, bytes, hipMemcpyDeviceToDevice, runner_.st));
++            offset += bytes;
++        }
++        HCK(hipStreamSynchronize(runner_.st));
++    }
++
++public:
++    explicit LayerRingCheckpoint(Runner& runner) : runner_(runner) {}
++    ~LayerRingCheckpoint() { if (snapshot_) (void)hipFree(snapshot_); }
++    LayerRingCheckpoint(const LayerRingCheckpoint&) = delete;
++    LayerRingCheckpoint& operator=(const LayerRingCheckpoint&) = delete;
++    int position() const { return pos_; }
++    void reset() { pos_ = -1; }
++
++    int seek(int common, int resident, int prompt) const {
++        const int start = std::min({common, resident, prompt - 1});
++        const int rewind_limit = runner_.ring - runner_.c.window - 32;
++        return start > 0 && resident - start <= rewind_limit ? start : 0;
++    }
++
++    void capture(int pos) {
++        if (!snapshot_) {
++            size_t layers = 0;
++            for (int layer = runner_.g.first_layer; layer < runner_.g.end_layer; ++layer)
++                if (runner_.c.is_swa[layer]) ++layers;
++            const size_t bytes = layers * mla_cache_bytes(runner_.ring, runner_.kv_q8);
++            HCK(hipMalloc((void**)&snapshot_, std::max<size_t>(bytes, 1)));
++        }
++        copy(false);
++        pos_ = pos;
++    }
++
++    void rewind(int resident, int start, bool restore) {
++        const int source = restore ? pos_ : resident;
++        strata_tunnel::require(start <= resident && seek(start, source, start + 1) == start,
++                               "Hy4 KV rewind is outside the resident sliding window");
++        if (restore) copy(true);
++        if (start < pos_) reset();
++    }
++};
++#endif
++
+ // ---- protocol output: one line at a time, flushed -------------------------------------------------------------------------------------------------------------
+ #ifndef _MSC_VER
+ inline void proto(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+@@ -266,6 +325,20 @@ inline int hy4_serve_main(const ServeOpts& o) {
+     HCK(hipMemGetInfo(&fr, &tot));
+     fprintf(stderr, "[gpu] %s %s free %.1f / %.1f GiB\n", p.name, gpu_arch(p), fr / 1073741824.0, tot / 1073741824.0);
+     GpuModel g;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++    const bool tunnel = !o.tunnel_role.empty();
++    if (tunnel) {
++        if ((o.tunnel_role != "head" && o.tunnel_role != "tail") || o.tunnel_ip.empty() ||
++            o.tunnel_cut < 2 || o.tunnel_cut >= 42 || o.tunnel_port < 1024 || o.tunnel_port > 65535 ||
++            !o.peer_devs.empty() || (o.tunnel_role == "tail" && o.draft != "off") ||
++            !o.vision.empty() || !o.cc_dir.empty()) {
++            proto("ERR Hy4 layer tunnel requires head/tail, IP, cut and one GPU, with vision and disk cache off and drafting on the head only");
++            return 1;
++        }
++        g.first_layer = o.tunnel_role == "tail" ? o.tunnel_cut : 0;
++        g.end_layer = o.tunnel_role == "tail" ? 42 : o.tunnel_cut;
++    }
++#endif
+     g.primary_gpu = o.primary_gpu;
+     g.has_vision = !o.vision.empty();
+     g.draft_enabled = (o.draft != "off");
+@@ -319,26 +392,78 @@ inline int hy4_serve_main(const ServeOpts& o) {
+     DFly2 df(r);
+     bool use_spec = false;
+     if (o.draft != "off") {
+-        if (r.Tc < 8) {
+-            if (o.draft == "dfly2") {
+-                fprintf(stderr, "[dfly2] chunk %d < 8; starting without drafter\n", r.Tc);
+-            }
+-        } else {
++        if (r.Tc < 8) err = "prefill chunk must be at least 8";
++        else {
+             size_t df_fr = 0, df_tot = 0;
+             HCK(hipMemGetInfo(&df_fr, &df_tot));
+             const size_t df_need = (size_t)512 << 20;
+             if (df_fr < df_need && r.vcache_nslots > 0) r.vcache_release_vram(df_need);
+-            if (df.init(err)) {
+-                use_spec = true;
+-                r.det_mix = true;
+-            } else {
+-                fprintf(stderr, "[dfly2] drafter unavailable (%s); continuing without drafter\n", err.c_str());
+-                err.clear();
++            use_spec = df.init(err);
++        }
++        if (use_spec) r.det_mix = true;
++        else {
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++            if (tunnel && o.draft == "dfly2") {
++                proto("ERR Hy4 split DFly2: %s", err.c_str());
++                return 1;
+             }
++#endif
++            fprintf(stderr, "[dfly2] drafter unavailable (%s); continuing without drafter\n", err.c_str());
++            err.clear();
+         }
+     }
++    SpecCfg spec_config = o.spec;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++    std::unique_ptr<LayerClient> layer_client;
++    LayerRingCheckpoint layer_cache(r);
++    if (tunnel) try {
++        ModelDigest identity{};
++        std::memcpy(identity.data(), g.rd.header().sections[4].sha256, identity.size());
++        strata_tunnel::require(r.c.n_layers == 42 && r.c.hidden == 3072 && r.c.hc == 4,
++                               "Unexpected Hy4 layer geometry");
++        if (o.tunnel_role == "tail") {
++            serve_layers(o.tunnel_ip.c_str(), o.tunnel_port, o.tunnel_cut, max_ctx, r.Tc, identity, r.layer_draft_layout(),
++                [&](const int32_t* ids, int pos, int rows, std::vector<float>& activation,
++                    LayerRows result, const LayerDraftLayout& draft, std::vector<uint8_t>& delta) {
++                    if (draft.row_bytes && !r.dfly_cap) {
++                        r.dfly_capture_alloc();
++                        skd::moe_dec_max_m() = 16;
++                        skd::lin_gemv_max_m() = 16;
++                        g_mla_batch_invariant = 1;
++                        fprintf(stderr, "[hy4 split] DFly2 verifier and KV export enabled\n");
++                    }
++                    if (!r.forward_chunk(ids, pos, rows, err, nullptr, activation.data()))
++                        throw std::runtime_error(err);
++                    if (result != no_rows) {
++                        const size_t first = result == last_row ? size_t(rows - 1) * activation_width : 0;
++                        const size_t width = result == last_row ? activation_width : size_t(rows) * activation_width;
++                        HCK(hipMemcpyAsync(activation.data() + first, r.x + first, width * sizeof(float), hipMemcpyDeviceToHost, r.st));
++                    }
++                    r.transfer_layer_draft(draft, pos, rows, result, delta, true);
++                    if (delta.empty()) HCK(hipStreamSynchronize(r.st));
++                }, layer_cache);
++            return 0;
++        }
++        layer_client = std::make_unique<LayerClient>(o.tunnel_ip.c_str(), o.tunnel_port, o.tunnel_cut,
++                                                    max_ctx, r.Tc, identity,
++                                                    use_spec ? r.layer_draft_layout() : LayerDraftLayout{});
++        r.layer_client = layer_client.get();
++        const char* pipeline = getenv("HY4_TUNNEL_PREFILL_PIPELINE");
++        r.layer_prefill_pipeline = !pipeline || atoi(pipeline) != 0;
++        // The tunnel commits a contiguous prefix. Branch compaction requires a different protocol.
++        spec_config.tree = false;
++        spec_config.check = false;
++        spec_config.exact = true;
++        spec_config.inv = true;
++        fprintf(stderr, "[hy4 split] handoff at layer %d, prefill=%s, draft=%s\n", o.tunnel_cut,
++                r.layer_prefill_pipeline ? "pipeline" : "sync", use_spec ? "dfly2" : "off");
++    } catch (const std::exception& e) {
++        proto("ERR Hy4 layer tunnel: %s", e.what());
++        return 1;
++    }
++#endif
+     std::unique_ptr<Spec> spec;
+-    if (use_spec) spec.reset(new Spec(r, df, o.spec));
++    if (use_spec) spec.reset(new Spec(r, df, spec_config));
+ #ifdef STRATA_HY4_DISTRIBUTED
+     if (o.remote_experts) o.remote_experts->start(r.Tc);
+ #endif
+@@ -453,6 +578,29 @@ inline int hy4_serve_main(const ServeOpts& o) {
+         // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), or parked SSD sequence
+         int start = 0;
+         bool from_ck = false;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++        if (layer_client) {
++            const int common = (reuse && fwd > 0) ? ConvCache::common(tok.data(), fwd, q.ids) : 0;
++            const int live = layer_cache.seek(common, fwd, T0);
++            const int saved = layer_cache.seek(common, layer_cache.position(), T0);
++            start = std::max(live, saved);
++            try {
++                if (start > 0 && start < fwd) {
++                    const bool restore = saved > live;
++                    layer_client->kv_control(layer_rewind, start, restore);
++                    layer_cache.rewind(fwd, start, restore);
++                } else if (start == 0) {
++                    layer_cache.reset();
++                }
++            } catch (const std::exception& e) {
++                proto("ERR Hy4 split KV: %s", e.what());
++                return 1;
++            }
++            fprintf(stderr, "[hy4 split] prefill total=%d common=%d reused=%d fresh=%d source=%s\n",
++                    T0, common, start, T0 - start, start == 0 ? "cold" : saved > live ? "prompt-end" : "live");
++            r.discard_engram_prefetch();
++        } else
++#endif
+         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
+             const int n = ConvCache::common(tok.data(), fwd, q.ids);
+             if (n == fwd && fwd < T0) start = fwd;
+@@ -492,7 +640,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
+         }
+         if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
+         tok.assign(q.ids.begin(), q.ids.end());
+-        fwd = 0;
++        fwd = start;
+         if (start > 0) proto("RESUME %d", start);
+         std::mt19937_64 rng(q.s.seed ? q.s.seed : std::random_device{}());
+         const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
+@@ -501,13 +649,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
+         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+         while (done < T0) {
+             int T = std::min(r.Tc, T0 - done);
+-            if (!r.forward_chunk(tok.data(), done, T, err)) {
++            const bool last = done + T == T0;
++            if (!r.forward_chunk(tok.data(), done, T, err, nullptr, nullptr, last)) {
+                 failed = true;
+                 break;
+             }
+             done += T;
+             if (done < T0) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+-            const bool last = done == T0;
+             if (done > start) dirty = true;
+             if (last) {
+                 r.head(T, T - 1);
+@@ -515,10 +663,25 @@ inline int hy4_serve_main(const ServeOpts& o) {
+             }
+             HCK(hipStreamSynchronize(r.st));
+             r.pflush();
+-            const double ms = (now_s() - t0) * 1000.0;
+-            proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
+-            fwd = done;
++            int committed = done;
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++            if (layer_client && layer_client->pending()) committed = done - T;
++#endif
++            if (committed > fwd) {
++                const double ms = (now_s() - t0) * 1000.0;
++                proto("PP %d %d %.0f %.1f", committed, T0, ms, (committed - start) / std::max(1e-9, ms / 1000.0));
++                fwd = committed;
++            }
+             if (last && !has_images) cc.checkpoint(r, T0);
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++            if (last && layer_client && reuse) try {
++                layer_client->kv_control(layer_checkpoint, T0);
++                layer_cache.capture(T0);
++            } catch (const std::exception& e) {
++                proto("ERR Hy4 split checkpoint: %s", e.what());
++                return 1;
++            }
++#endif
+             if (!last && in.stop.load()) {
+                 cancelled = true;
+                 break;
+@@ -533,8 +696,16 @@ inline int hy4_serve_main(const ServeOpts& o) {
+         const char* finish = "length";
+         const double t1 = now_s();
+         if (cancelled) {
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++            if (layer_client && layer_client->pending()) try {
++                fwd = r.finish_layer_block();
++            } catch (const std::exception& e) {
++                proto("ERR Hy4 split drain: %s", e.what());
++                return 1;
++            }
++#endif
+             proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
+-            fwd = 0;
++            if (!g.staged() || !reuse) fwd = 0;
+             continue;
+         }
+         const int room = max_ctx - T0 - 1;
+diff --git a/engine/src/hy4flash/run/hy4_spec.hip.h b/engine/src/hy4flash/run/hy4_spec.hip.h
+index b646fc9..e1cd1c8 100644
+--- a/engine/src/hy4flash/run/hy4_spec.hip.h
++++ b/engine/src/hy4flash/run/hy4_spec.hip.h
+@@ -366,7 +366,7 @@ public:
+             const double tv0 = now_s();
+             if (!is_branched) {
+                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
+-                if (!r.forward_chunk(tok.data(), a, T, err, nullptr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
++                if (!r.forward_chunk(tok.data(), a, T, err, nullptr, nullptr, true, true)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
+             } else {
+                 if (!r.forward_chunk(tok.data(), a, T, err, &tr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
+             }
+@@ -501,6 +501,15 @@ public:
+             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
+             if (alive) alive = push_emit(nxt);
+             fwd = std::min(fwd, (int)tok.size());
++#ifdef STRATA_HY4_WINDOWS_TUNNEL
++            if (r.layer_client) try {
++                r.layer_client->kv_control(layer_commit, fwd);
++            } catch (const std::exception& e) {
++                err = e.what();
++                finish = "error";
++                break;
++            }
++#endif
+             const double itms = (now_s() - ti0) * 1000.0;
+             S.t_spec_total += itms;
+             note_iter(itms, n + 1, true);

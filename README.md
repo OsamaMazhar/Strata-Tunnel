@@ -2,19 +2,27 @@
 
 <img src="assets/strata-tunnel-logo.png" alt="Strata Tunnel logo" width="184">
 
-Strata Tunnel runs one Strata MoE model across two CUDA 13+ hosts.
-Each worker holds a contiguous range of layers, including its own KV and
-expert cache. The patched Strata engine exchanges data over local shared
-memory with the bridge, which sends the activations and verification results
-over direct TCP. The [resident API](#dual-host-vision-api) supports
+Strata Tunnel runs one Strata MoE model across two Windows CUDA 13+ hosts.
+Each worker executes a contiguous layer range with stage-local target KV and
+expert weights. Qwen uses local shared memory and an external TCP bridge.
+Hy4 uses its own TCP layer protocol and a patched native CUDA worker.
+The [Qwen resident API](#dual-host-vision-api) supports
 configurable layer splits (`cut`), context/KV settings, per-host expert
 placement, optional vision and DFlash2, a separate monitor, and one-click
 preflight + auto-sizing via `tunnel-doctor.py`.
 
 The Windows workers are built from [Strata v0.2.23](https://github.com/Niko1221/Strata/releases/tag/v0.2.23)
-at `4560d03`, with bridge protocol v9.
+at `4560d03`. Qwen uses bridge protocol v9 and Hy4 uses H4L3.
 
-Start with `python tunnel-doctor.py` and the [deployment guide](docs/deployment.md)
+| Model family | Released dual-host support |
+| --- | --- |
+| Qwen3.8-Flash-Next | Q4_K_XL v3.1 resident text/vision API and validated IQ3_XXS v3.1 benchmarks. Other compatible Flash-Next quants have model-dependent placement and validation. |
+| Hy4 Flash | **SQ-96 text API** on Windows CUDA, pipelined prefill, prefix reuse, Q8/FP16 KV and optional DFly2. |
+| Edge0 120B / 145B | Separate model and engine fork. Dual-host integration is open. |
+
+[Hy4 CMD setup](docs/deployment.md#hy4-windows-双机) · [技术报告：Qwen → Hy4、状态交换和网络实测](docs/deployment.md#双机技术报告)
+
+For Qwen, start with `python tunnel-doctor.py` and the [deployment guide](docs/deployment.md)
 for the two host roles, CUDA 13+ runtime checks, SSH/SFTP setup, required ports,
 direct Ethernet, and API access from a third machine.
 
