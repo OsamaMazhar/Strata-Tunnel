@@ -153,10 +153,20 @@ class Cluster:
         DUAL['write_json'](boot, DUAL['make_workload'](config, [0], 1, [248046]))
         engine_name = 'strata.exe' if tail_platform == 'windows' else 'strata'
         bridge_name = 'bridge.exe' if tail_platform == 'windows' else 'bridge'
+        if tail_platform == 'linux':
+            if not config.get('tail_bridge_file'):
+                raise ValueError('Linux tail requires tail_bridge_file, the Linux strata_bridge build')
+            tail_bridge = Path(config['tail_bridge_file'])
+            with tail_bridge.open('rb') as bridge_binary:
+                if bridge_binary.read(4) != b'\x7fELF':
+                    raise ValueError(f'Linux tail bridge is not an ELF binary: {tail_bridge}')
+        else:
+            tail_bridge = Path(config.get('tail_bridge_file') or head['bridge'])
+
         assets = {
             'stage.py': Path(DUAL['STAGE']),
             engine_name: Path(config['tail_engine_file']),
-            bridge_name: Path(head['bridge']),
+            bridge_name: tail_bridge,
             'profile.bin': profiles['tail'][0],
             'model.json': boot,
         }
@@ -193,7 +203,8 @@ class Cluster:
             code += '& $python ' + ' '.join(map(quote, tail_args)) + '; exit $LASTEXITCODE'
             remote_cmd = tc.remote_ps_command(code)
         else:
-            code = 'exec python3 ' + ' '.join(map(tc.sh_literal, tail_args))
+            python = tc.sh_literal(tail.get('python', 'python3'))
+            code = 'exec ' + python + ' ' + ' '.join(map(tc.sh_literal, tail_args))
             remote_cmd = tc.remote_sh_command(code)
 
         command = [

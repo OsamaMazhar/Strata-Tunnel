@@ -146,7 +146,7 @@ static int tcp_connect(const std::string& id, const char* ip, uint16_t port, boo
     Transfer transfer(resident);
     std::vector<uint8_t> payload(capacity);
     for (;;) {
-        const DWORD wait = resident && !transfer.active ? INFINITE : transfer.count == 0 ? startup_timeout : frame_timeout;
+        const uint32_t wait = resident && !transfer.active ? no_timeout : transfer.count == 0 ? startup_timeout : frame_timeout;
         const auto request = head_tx.receive(payload.data(), payload.size(), wait);
         transfer.check_request(request);
         peer.send_frame(request, payload.data());
@@ -158,7 +158,7 @@ static int tcp_connect(const std::string& id, const char* ip, uint16_t port, boo
 }
 
 static int check() {
-    const auto name = std::string("Local\\StrataTunnel-check-") + std::to_string(GetCurrentProcessId());
+    const auto name = std::string("Local\\StrataTunnel-check-") + std::to_string(process_id());
     Channel owner(name, true), peer(name, false);
     bool duplicate = false, oversized = false, stale = false;
     try { Channel other(name, true); } catch (const std::runtime_error&) { duplicate = true; }
