@@ -164,7 +164,7 @@ def make_workload(config, ids, max_tokens, eos_ids, thinking=0, close_token=None
     ]
 
     work = {
-        'status': 'workload', 'version': '0.1.69', 'model_revision': revision,
+        'status': 'workload', 'version': '0.1.72', 'model_revision': revision,
         'prompt_ids': ids, 'requested_tokens': max_tokens, 'eos_ids': sorted(eos_ids),
         'reasoning_effort': 'medium' if thinking else 'off', 'reasoning_budget_tokens': thinking,
         'common_args': common_args,
@@ -174,6 +174,11 @@ def make_workload(config, ids, max_tokens, eos_ids, thinking=0, close_token=None
             'STRATA_ARENA_RAM_FALLBACK': '0', 'STRATA_ADAPT_FETCH': '0', 'STRATA_PREFILL_CPU_SHARE': '0',
         },
     }
+    if resolved.get('deterministic'):
+        work['environment']['STRATA_DETERMINISTIC'] = '1'
+    if resolved.get('l2_prefetch'):
+        work['environment']['STRATA_L2_PF'] = '1'
+        work['environment']['STRATA_DF_PDL'] = '1'
     if thinking:
         work['reasoning_close_token'] = close_token
     return work
@@ -223,10 +228,18 @@ def stage_profiles(source, folder, *, cut=None, layers=None, experts_per_layer=N
     return profiles
 
 
-def stage_options(stage, role, placement=PLACEMENT):
+def stage_options(stage, role, placement=PLACEMENT, *, resolved=None):
     budget_slots, fixed_count, ram_gib = placement[role]
     args = ['--resident-gib', str(ram_gib), '--expert-slots', str(budget_slots),
             '--fixed-gpu-experts', str(fixed_count)]
+    if resolved is not None:
+        args.extend([
+            '--pool-workers', str(resolved.get(f'{role}_pool_workers', 2)),
+            '--adapt-every', str(resolved.get(f'{role}_adapt_every', 0)),
+            '--adapt-swaps', str(resolved.get(f'{role}_adapt_swaps', 0)),
+            '--pcie-frac', str(resolved.get(f'{role}_pcie_frac', 0.0)),
+            '--partial-pin-gib', str(resolved.get(f'{role}_partial_pin_gib', 0.0)),
+        ])
     for item in ('engine', 'bridge', 'model_root', 'runtime_dir', 'profile'):
         args.extend(('--' + item.replace('_', '-'), str(stage[item])))
     if stage.get('ple_table'):

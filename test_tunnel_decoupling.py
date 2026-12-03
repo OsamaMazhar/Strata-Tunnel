@@ -231,6 +231,81 @@ class TunnelDecouplingTests(unittest.TestCase):
             self.assertEqual(resolved['_resolved_placement']['tail'], (1700, 2112, 22))
             self.assertEqual(resolved['_resolved_model']['ple']['verify'], 'pinned')
 
+    def test_dynamic_expert_and_dflash_window_config(self):
+        cfg = {
+            'connection': '.local/connection.json',
+            'bridge_port': 55009,
+            'cut': 34,
+            'prefill_batch': 2048,
+            'drafting': 'dflash2',
+            'spec_width': 5,
+            'spec_split': False,
+            'pool_workers': 6,
+            'adapt_every': 2,
+            'adapt_swaps': 96,
+            'head_pcie_frac': 0.35,
+            'tail_pcie_frac': 0.25,
+            'head_partial_pin_gib': 18,
+            'tail_partial_pin_gib': 8,
+            'deterministic': True,
+            'l2_prefetch': True,
+            'head_experts': 1216,
+            'tail_experts': 2304,
+            'head_ram_gib': 48,
+            'tail_ram_gib': 17,
+            'model': {'layers': 48, 'experts_per_layer': 512, 'ple': {'enabled': False}},
+            'head': {'model_root': 'D:/nonexistent', 'runtime_dir': 'C:/CUDA/bin'},
+            'tail': {'model_root': 'C:/nonexistent', 'runtime_dir': 'C:/CUDA/bin'},
+        }
+        resolved = tc.resolve_tunnel_config(cfg)
+        self.assertEqual(resolved['spec_width'], 5)
+        self.assertIs(resolved['spec_split'], False)
+        self.assertEqual(resolved['head_pool_workers'], 6)
+        self.assertEqual(resolved['tail_pool_workers'], 6)
+        self.assertEqual(resolved['head_adapt_every'], 2)
+        self.assertEqual(resolved['head_adapt_swaps'], 96)
+        self.assertAlmostEqual(resolved['head_pcie_frac'], 0.35)
+        self.assertAlmostEqual(resolved['tail_pcie_frac'], 0.25)
+        self.assertAlmostEqual(resolved['head_partial_pin_gib'], 18.0)
+        self.assertAlmostEqual(resolved['tail_partial_pin_gib'], 8.0)
+        self.assertTrue(resolved['deterministic'])
+        self.assertTrue(resolved['l2_prefetch'])
+
+        stage = runpy.run_path(str(PROJECT / 'run-qwen-tcp-stage.py'))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pack').mkdir()
+            (p / 'gguf').mkdir()
+            for fn in ('pack/dense.bin', 'pack/index.txt', 'gguf/s1.gguf', 'gguf/s4.gguf', 'prof.bin', 'exe.bin', 'work.json'):
+                (p / fn).write_bytes(b'ok')
+            dual = runpy.run_path(str(PROJECT / 'run-qwen-dual.py'))
+            resolved['head']['model_root'] = str(p)
+            resolved['model']['shards'] = ['s1.gguf', 's4.gguf']
+            resolved['_resolved_model']['shards'] = ['s1.gguf', 's4.gguf']
+            work = dual['make_workload'](resolved, [1, 2, 3], 16, [248046])
+            self.assertEqual(work['version'], '0.1.72')
+            self.assertEqual(work['environment']['STRATA_DETERMINISTIC'], '1')
+            self.assertEqual(work['environment']['STRATA_L2_PF'], '1')
+            tc.write_json(p / 'work.json', work)
+            opts = stage['parse_options']([
+                'head', '--run-id', 'a' * 32, '--port', '55009', '--cut', '34', '--resident',
+                '--spec-width', '5', '--no-spec-split', '--draft-taps', '5,15,25,35,45',
+                '--draft-model', str(p / 'exe.bin'), '--draft-vocab', str(p / 'exe.bin'),
+                '--pool-workers', '6', '--adapt-every', '2', '--adapt-swaps', '96',
+                '--pcie-frac', '0.35', '--partial-pin-gib', '18',
+                '--expert-slots', '1216', '--fixed-gpu-experts', '1216', '--resident-gib', '48',
+                '--engine', str(p / 'exe.bin'), '--bridge', str(p / 'exe.bin'), '--model-root', str(p),
+                '--runtime-dir', str(p), '--profile', str(p / 'prof.bin'), '--workload', str(p / 'work.json'),
+            ])
+            wargs = stage['worker_args'](opts, work)
+            self.assertEqual(wargs[wargs.index('--spec') + 1], '5')
+            self.assertIn('--no-spec-split', wargs)
+            self.assertNotIn('--spec-split', wargs)
+            self.assertEqual(wargs[wargs.index('--pool-workers') + 1], '6')
+            self.assertEqual(wargs[wargs.index('--adapt-every') + 1], '2')
+            self.assertEqual(wargs[wargs.index('--adapt-swaps') + 1], '96')
+            self.assertEqual(wargs[wargs.index('--pcie-frac') + 1], '0.35')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

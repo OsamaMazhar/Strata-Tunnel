@@ -11,8 +11,10 @@ configurable layer splits (`cut`), context/KV settings, per-host expert
 placement, optional vision and DFlash2, a separate monitor, and one-click
 preflight + auto-sizing via `tunnel-doctor.py`.
 
-The Windows workers are built from [Strata v0.2.23](https://github.com/Niko1221/Strata/releases/tag/v0.2.23)
-at `4560d03`. Qwen uses bridge protocol v9 and Hy4 uses H4L3.
+The Windows workers are built from [Strata v0.2.24](https://github.com/Niko1221/Strata/releases/tag/v0.2.24)
+at `70ac2f2`. Qwen uses bridge protocol v9 (with per-host dynamic RAM↔VRAM expert
+swaps, PCIe DMA miss sharing, multi-core CPU expert pools, DFlash2 `spec_width=2..8`
+with prefill prompt-tap ingestion, and vision-history DFlash2 decode) and Hy4 uses H4L3.
 
 | Model family | Released dual-host support |
 | --- | --- |
@@ -59,8 +61,8 @@ python tunnel-doctor.py --simulate --quant q4_k_xl --head-vram-gib 22.5 --head-r
 ```bat
 git clone https://github.com/dongzn2017/Strata-Tunnel.git
 cd Strata-Tunnel
-git clone --branch v0.2.23 https://github.com/Niko1221/Strata.git upstream
-git -C upstream checkout --detach 4560d03793482ef367294cfbd86a4df8d5679e72
+git clone --branch v0.2.24 https://github.com/Niko1221/Strata.git upstream
+git -C upstream checkout --detach 70ac2f24647cbd6c645de9e8916ea30435aa9f86
 call build-shm-engine.cmd
 call build-shm-engine.cmd sm86
 python -m pip install -r upstream\terminal\requirements.txt
@@ -114,8 +116,13 @@ curl http://127.0.0.1:8080/v1/models
 | `--model-id STR` | 暴露在 `/v1/models` 中的模型 ID（未指定时按模型与 PLE 自动推导，旧版 Q4_K_XL v31 保持原 ID 兼容）。 |
 | `--prefill-batch N` | 图文请求的预填充块大小。`0` 用串行路径，`2–2048` 用分块。块越大，临时显存和单次桥接帧越大。 |
 | `--vision`、`--no-vision` | 显式开启或关闭 API 的图片输入。开启需要配置 `vision` 资产。省略开关时沿用配置文件。 |
-| `--drafting off\|dflash2` | 文本解码是否启用草稿。`dflash2` 由主机起草、两端验证，图像请求走串行目标路径。 |
+| `--drafting off\|dflash2` | 解码是否启用草稿。`dflash2` 由主机起草、两端验证（已支持历史带图对话的纯文本解码段，并在批量预填充末尾喂入 128 token prompt tap）。 |
+| `--spec-width N` | DFlash2 验证窗口宽度（`2–8`，推荐 `4`），配合 `--no-spec-split` 关闭拆分窗口开销。 |
 | `--draft-conf N` | DFlash2 提议候选的最低置信度，默认 `0.7`，范围 `0–1`。提高它会减少低置信度提议。 |
+| `--pool-workers N` | 两端 CPU 专家线程池工作线程数（推荐 `物理核数 - 1`，如 6 核设 `5`；也可按 `head_pool_workers` / `tail_pool_workers` 分设）。 |
+| `--adapt-every N`、`--adapt-swaps N` | 每台机器本段内的 RAM↔VRAM 动态专家换入周期与单轮最大换入数（推荐 `4` / `16`，隐藏在对端等待窗口内）。 |
+| `--pcie-frac F` | 本端 RAM 专家 miss 通过 PCIe DMA 交给 GPU 分担的比例（推荐主机 `0.25`、从机 `0.20`，配合 `partial_pin_gib` 启用 WDDM 部分锁页）。 |
+| `--l2-prefetch` | 开启 Strata L2 预取与 DFlash2 PDL（`STRATA_L2_PF=1` + `STRATA_DF_PDL=1`）。 |
 | `--head-experts N`、`--tail-experts N` | 两端固定放到显存的专家数（上限已放开至本段全部专家，适配 24 GB / 32 GB 大显存卡）。 |
 | `--head-ram-gib N`、`--tail-ram-gib N` | 两端用于专家权重的 RAM 预算，单位 GiB。引擎根据实际可用 RAM 设上限，启动时检查本端所有专家都已驻留。 |
 
@@ -146,8 +153,8 @@ matches the tested profile. Put the DFlash2 selector pack and its draft
 vocabulary on the 5070.
 
 ```powershell
-git clone --branch v0.2.23 https://github.com/Niko1221/Strata.git upstream
-git -C upstream checkout --detach 4560d03793482ef367294cfbd86a4df8d5679e72
+git clone --branch v0.2.24 https://github.com/Niko1221/Strata.git upstream
+git -C upstream checkout --detach 70ac2f24647cbd6c645de9e8916ea30435aa9f86
 .\build-shm-engine.cmd
 .\build-shm-engine.cmd sm86
 ```

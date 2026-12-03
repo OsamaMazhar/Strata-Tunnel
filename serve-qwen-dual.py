@@ -174,19 +174,39 @@ def main():
     parser.add_argument('--prefill-batch', type=int, help='text and image prefill rows per batch (0 for serial), overriding the config')
     parser.add_argument('--drafting', choices=('off', 'dflash2'), help='override the resident text draft mode')
     parser.add_argument('--draft-conf', type=float, help='minimum cumulative DFlash2 confidence (default 0.7)')
+    parser.add_argument('--spec-width', type=int, help='DFlash2 verification window width (2-8, default 2)')
+    parser.add_argument('--spec-split', action=argparse.BooleanOptionalAction, default=None,
+                        help='verify window positions in 2 split groups (--spec-split) or 1 joint batch (--no-spec-split)')
+    parser.add_argument('--pool-workers', type=int, help='CPU expert thread pool workers per host')
+    parser.add_argument('--adapt-every', type=int, help='dynamic RAM<->VRAM expert swap interval in decode windows (0 disables)')
+    parser.add_argument('--adapt-swaps', type=int, help='max dynamic RAM<->VRAM expert swaps per adaptive round')
+    parser.add_argument('--pcie-frac', type=float, help='fraction of missed RAM experts streamed over PCIe DMA (0..1)')
+    parser.add_argument('--deterministic', action=argparse.BooleanOptionalAction, default=None,
+                        help='enable Strata v0.2.24 deterministic mode (STRATA_DETERMINISTIC=1)')
+    parser.add_argument('--l2-prefetch', action=argparse.BooleanOptionalAction, default=None,
+                        help='enable L2 weight prefetch + PDL overlap on supported GPUs')
     parser.add_argument('--vision', action=argparse.BooleanOptionalAction, default=None,
                         help='enable configured vision assets or start a text-only API with --no-vision')
     for role in ('head', 'tail'):
         parser.add_argument(f'--{role}-experts', type=int, help=f'fixed number of {role} GPU experts')
         parser.add_argument(f'--{role}-ram-gib', type=int, help=f'RAM budget in GiB for the {role} experts')
+        parser.add_argument(f'--{role}-pool-workers', type=int, help=f'CPU expert thread pool workers on {role}')
+        parser.add_argument(f'--{role}-adapt-every', type=int, help=f'adaptive expert swap interval on {role}')
+        parser.add_argument(f'--{role}-adapt-swaps', type=int, help=f'max expert swaps per adaptive round on {role}')
+        parser.add_argument(f'--{role}-pcie-frac', type=float, help=f'PCIe DMA expert miss share on {role} (0..1)')
+        parser.add_argument(f'--{role}-partial-pin-gib', type=float, help=f'CUDA-registered hot RAM prefix GiB on {role}')
     args = parser.parse_args()
 
     config_path = args.config.resolve()
     raw_config = tc.read_json(config_path)
     overrides = {}
     for key in ('cut', 'context', 'kv_format', 'kv_resident', 'vram_reserve_mib', 'model_id',
-                'prefill_batch', 'drafting', 'draft_conf',
-                'head_experts', 'tail_experts', 'head_ram_gib', 'tail_ram_gib'):
+                'prefill_batch', 'drafting', 'draft_conf', 'spec_width', 'spec_split',
+                'pool_workers', 'adapt_every', 'adapt_swaps', 'pcie_frac', 'deterministic', 'l2_prefetch',
+                'head_experts', 'tail_experts', 'head_ram_gib', 'tail_ram_gib',
+                'head_pool_workers', 'tail_pool_workers', 'head_adapt_every', 'tail_adapt_every',
+                'head_adapt_swaps', 'tail_adapt_swaps', 'head_pcie_frac', 'tail_pcie_frac',
+                'head_partial_pin_gib', 'tail_partial_pin_gib'):
         value = getattr(args, key)
         if value is not None:
             overrides[key] = value

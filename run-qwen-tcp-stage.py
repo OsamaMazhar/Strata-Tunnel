@@ -158,13 +158,20 @@ def worker_args(options, reference):
         '--expert-profile': options.profile,
         '--resident-budget-gib': str(options.resident_gib),
         '--expert-cache': str(options.expert_slots),
-        '--pool-workers': '2',
+        '--pool-workers': str(options.pool_workers),
+        '--adapt-every': str(options.adapt_every),
+        '--adapt-swaps': str(options.adapt_swaps),
+        '--pcie-frac': str(options.pcie_frac),
         '--prefill': str(options.prefill_batch or 64),
     }
     args = reference['common_args'][:]
     if options.spec_width > 1:
         values['--spec'] = str(options.spec_width)
-    if options.spec_width == 2 and not any(key in args for key in ('--spec-split', '--no-spec-split')):
+    if options.spec_split is True:
+        args = [a for a in args if a not in ('--spec-split', '--no-spec-split')] + ['--spec-split']
+    elif options.spec_split is False:
+        args = [a for a in args if a not in ('--spec-split', '--no-spec-split')] + ['--no-spec-split']
+    elif options.spec_width == 2 and not any(key in args for key in ('--spec-split', '--no-spec-split')):
         args.append('--spec-split')
     for key in ('--native', '--ple-gguf'):
         if key in args:
@@ -177,6 +184,8 @@ def worker_args(options, reference):
     for key, value in values.items():
         if key in args:
             args[args.index(key) + 1] = str(value)
+        else:
+            args.extend([key, str(value)])
     for path in (root / 'pack' / 'dense.bin', root / 'pack' / 'index.txt', options.profile):
         if not path.is_file():
             raise RuntimeError(f'Missing worker input: {path}')
@@ -226,6 +235,10 @@ class ResidentStage:
             env.update(STRATA_TUNNEL_RUN=options.run_id, STRATA_TUNNEL_ROLE=self.role, STRATA_TUNNEL_CUT=str(options.cut),
                        STRATA_TUNNEL_RESIDENT='1', STRATA_TUNNEL_CACHE_SCOPE='stage', STRATA_TUNNEL_MEMORY_SCOPE='stage',
                        STRATA_TUNNEL_FIXED_GPU_EXPERTS=str(options.fixed_gpu_experts), CUDA_VISIBLE_DEVICES='0')
+            if options.partial_pin_gib > 0 or options.pcie_frac > 0:
+                env['STRATA_PARTIAL_PIN'] = '1'
+                if options.partial_pin_gib > 0:
+                    env['STRATA_PARTIAL_PIN_GIB'] = str(options.partial_pin_gib)
             if options.prefill_batch:
                 env['STRATA_TUNNEL_PREFILL_ROWS'] = str(options.prefill_batch)
             if options.spec_width > 1:
@@ -293,6 +306,7 @@ class ResidentStage:
         prefill = (0, 0, 0)
         reused = 0
         spec = (0, 0, 0, 0, 0)
+        adapt = (0, 0, 0)
         prefill_compute_us = 0
         started = time.perf_counter()
         deadline = started + self.options.request_timeout
@@ -312,6 +326,8 @@ class ResidentStage:
                 self.status.update(reused=reused, prompt_tokens_processed=reused if batched else None)
             elif line.startswith('SHM_SPEC '):
                 spec = tuple(map(int, line.split()[1:]))
+            elif line.startswith('SHM_ADAPT '):
+                adapt = tuple(map(int, line.split()[1:]))
             elif line.startswith('SHM_PREFILL_DONE '):
                 prefill = tuple(map(int, line.split()[1:]))
             elif line.startswith('SHM_PREFILL_COMPUTE_US '):
@@ -330,10 +346,14 @@ class ResidentStage:
         ttft = (received[0] - started) * 1000
         decode = (received[-1] - received[0]) * 1000
         self.status.update('ready', generated_tokens=len(received), expert_file_bytes=0, forward_payload_bytes=sent,
-                           drafts_proposed=spec[1], drafts_accepted=spec[2], requests_served=self.requests)
+                           draft_windows=spec[0], drafts_proposed=spec[1], drafts_accepted=spec[2],
+                           tokens_per_window=round((spec[0] + spec[2]) / spec[0], 2) if spec[0] else None,
+                           adapt_rounds=adapt[0], adapt_swaps=adapt[1], adapt_ms=round(adapt[2] / 1000, 1),
+                           requests_served=self.requests)
         return {'steps': steps, 'bytes': sent, 'request': self.requests, 'generated': len(received),
                 'prompt_tokens': len(prompt), 'prompt_ms': ttft, 'decode_ms': decode, 'reused': reused,
                 'draft_windows': spec[0], 'draft_offered': spec[1], 'draft_accepted': spec[2],
+                'adapt_rounds': adapt[0], 'adapt_swaps': adapt[1], 'adapt_ms': adapt[2] / 1000,
                 'prefill_batches': prefill[0], 'prefill_positions': prefill[1],
                 'head_prefill_compute_ms': prefill_compute_us / 1000,
                 'finish': 'stop' if outcome[3] == 'eos' else 'length'}
@@ -344,6 +364,7 @@ class ResidentStage:
         prefill_compute_us = 0
         reused = 0
         spec = (0, 0, 0, 0, 0)
+        adapt = (0, 0, 0)
         while not stop.is_set():
             try:
                 _, line = self.worker.events.get(timeout=0.5)
@@ -365,12 +386,15 @@ class ResidentStage:
                 prefill_compute_us = 0
                 reused = 0
                 spec = (0, 0, 0, 0, 0)
+                adapt = (0, 0, 0)
                 self.status.update('running')
             elif line.startswith('SHM_REUSED '):
                 reused = int(line.split()[1])
                 self.status.update(reused=reused)
             elif line.startswith('SHM_SPEC '):
                 spec = tuple(map(int, line.split()[1:]))
+            elif line.startswith('SHM_ADAPT '):
+                adapt = tuple(map(int, line.split()[1:]))
             elif line.startswith('SHM_PREFILL_DONE '):
                 prefill = tuple(map(int, line.split()[1:]))
             elif line.startswith('SHM_PREFILL_COMPUTE_US '):
@@ -379,7 +403,9 @@ class ResidentStage:
                 reads = list(map(int, line.split()[1:]))
             elif line.startswith('SHM_DONE '):
                 steps, sent = self.complete(line, reads, prefill, reused, spec)
-                self.status.update('ready', expert_file_bytes=0, forward_payload_bytes=sent, requests_served=self.requests)
+                self.status.update('ready', expert_file_bytes=0, forward_payload_bytes=sent,
+                                   adapt_rounds=adapt[0], adapt_swaps=adapt[1], adapt_ms=round(adapt[2] / 1000, 1),
+                                   requests_served=self.requests)
                 if prefill[0]:
                     print(f'RESIDENT_PREFILL {self.requests} {prefill_compute_us}', flush=True)
                 print(f'RESIDENT_DONE {self.requests} {steps} {sent}', flush=True)
@@ -429,8 +455,8 @@ def run_stage(options):
     prompt = reference['prompt_ids']
     count = reference['requested_tokens']
     control = ''
-    if reference['version'] != '0.1.69' or type(count) is not int or count < (1 if options.workload else 2):
-        raise RuntimeError('Invalid v0.2.22 request or output token count')
+    if reference['version'] not in ('0.1.69', '0.1.70', '0.1.71', '0.1.72') or type(count) is not int or count < (1 if options.workload else 2):
+        raise RuntimeError('Invalid Strata workload/reference version or output token count')
     if options.workload:
         eos = reference['eos_ids']
         if not eos or any(type(token) is not int or token < 0 for token in eos):
@@ -464,6 +490,10 @@ def run_stage(options):
     env.update(reference['environment'])
     env.update(STRATA_TUNNEL_RUN=options.run_id, STRATA_TUNNEL_ROLE=options.role, STRATA_TUNNEL_CUT=str(options.cut),
                STRATA_TUNNEL_CACHE_SCOPE='stage', STRATA_TUNNEL_MEMORY_SCOPE='stage', CUDA_VISIBLE_DEVICES='0')
+    if options.partial_pin_gib > 0 or options.pcie_frac > 0:
+        env['STRATA_PARTIAL_PIN'] = '1'
+        if options.partial_pin_gib > 0:
+            env['STRATA_PARTIAL_PIN_GIB'] = str(options.partial_pin_gib)
     if options.fixed_gpu_experts is not None:
         env['STRATA_TUNNEL_FIXED_GPU_EXPERTS'] = str(options.fixed_gpu_experts)
     if options.vision_grid is not None:
@@ -590,6 +620,10 @@ def run_stage(options):
         vram = [line for line in worker.lines if line.startswith('SHM_VRAM ')]
         if len(vram) == 1:
             report['vram_free_bytes_at_ready'], report['vram_total_bytes'] = map(int, vram[0].split()[1:])
+        adapt_lines = [line for line in worker.lines if line.startswith('SHM_ADAPT ')]
+        if len(adapt_lines) == 1:
+            a_rounds, a_swaps, a_us = map(int, adapt_lines[0].split()[1:])
+            report.update(adapt_rounds=a_rounds, adapt_swaps=a_swaps, adapt_ms=a_us / 1000)
         if options.require_resident_experts and sum(read_bytes):
             raise RuntimeError('Stage read expert weights from SSD during the request')
         if head:
@@ -619,7 +653,9 @@ def run_stage(options):
             if child:
                 child.close()
         metrics = ('expert_gpu_slots', 'expert_ram_slots', 'expert_ram_bytes', 'expert_file_bytes',
-                   'drafts_proposed', 'drafts_accepted', 'ttft_ms', 'decode_tokens_s',
+                   'draft_windows', 'drafts_proposed', 'drafts_accepted', 'tokens_per_window',
+                   'adapt_rounds', 'adapt_swaps', 'adapt_ms',
+                   'ttft_ms', 'decode_tokens_s',
                    'forward_payload_bytes', 'reverse_payload_bytes')
         status.update({'match': 'verified', 'complete': 'complete'}.get(report['status'], 'failed'),
                       **{key: report[key] for key in metrics if key in report})
@@ -646,7 +682,14 @@ def parse_options(argv=None):
                         help='require this many GPU experts from a complete, stage-only ranked profile')
     parser.add_argument('--resident-gib', type=float)
     parser.add_argument('--require-resident-experts', action='store_true')
+    parser.add_argument('--pool-workers', type=int, default=2, help='CPU expert thread pool worker count')
+    parser.add_argument('--adapt-every', type=int, default=0, help='dynamic RAM<->VRAM expert swap interval in windows')
+    parser.add_argument('--adapt-swaps', type=int, default=0, help='max dynamic RAM<->VRAM expert swaps per round')
+    parser.add_argument('--pcie-frac', type=float, default=0.0, help='PCIe DMA miss share (0..1)')
+    parser.add_argument('--partial-pin-gib', type=float, default=0.0, help='CUDA-registered hot RAM prefix in GiB')
     parser.add_argument('--spec-width', type=int, help='1 disables drafting, 2–8 sets the verifier window')
+    parser.add_argument('--spec-split', action=argparse.BooleanOptionalAction, default=None,
+                        help='verify speculative positions in 2 groups (--spec-split) or 1 joint batch (--no-spec-split)')
     parser.add_argument('--drafter', choices=('dflash2', 'mtp'), default='dflash2')
     parser.add_argument('--draft-taps', help="ordered tap layer IDs from the same DFlash2 pack")
     parser.add_argument('--draft-model', type=lambda value: Path(value).resolve(strict=True))

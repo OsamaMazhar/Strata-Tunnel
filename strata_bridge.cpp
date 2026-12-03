@@ -62,7 +62,7 @@ struct Transfer {
 };
 
 static size_t reply_room(const Header& request) {
-    return request.kind == Kind::window ? capacity : sizeof(int32_t);
+    return (request.kind == Kind::window || request.kind == Kind::prefill) ? capacity : sizeof(int32_t);
 }
 
 static void ready() {

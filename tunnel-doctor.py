@@ -104,6 +104,51 @@ def running_local_engines():
     return found
 
 
+def local_physical_cores():
+    if os.name == 'nt':
+        try:
+            out = tc.checked(
+                ['powershell.exe', '-NoProfile', '-Command',
+                 '(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum'],
+                10,
+            ).strip()
+            val = int(out)
+            if val > 0:
+                return val
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            pairs = set()
+            phys = core = None
+            for line in Path('/proc/cpuinfo').read_text(encoding='utf-8').splitlines():
+                if not line.strip():
+                    if phys is not None and core is not None:
+                        pairs.add((phys, core))
+                    phys = core = None
+                elif line.startswith('physical id'):
+                    phys = line.partition(':')[2].strip()
+                elif line.startswith('core id'):
+                    core = line.partition(':')[2].strip()
+            if phys is not None and core is not None:
+                pairs.add((phys, core))
+            if pairs:
+                return len(pairs)
+        except OSError:
+            pass
+    return max(2, (os.cpu_count() or 4) // 2)
+
+
+def recommended_pool_workers(physical_cores):
+    cores = int(physical_cores) if physical_cores and int(physical_cores) > 0 else 6
+    return max(2, min(8, cores - 1))
+
+
+def recommended_partial_pin_gib(ram_gib, *, min_gib=2.0, max_gib=16.0):
+    val = max(min_gib, min(max_gib, float(ram_gib) * 0.35))
+    return round(val * 2.0) / 2.0
+
+
 def build_remote_windows_probe_script(tail_cfg, bridge_port):
     runtime_dir = tc.ps_literal(tail_cfg.get('runtime_dir') or '')
     model_root = tc.ps_literal(tail_cfg.get('model_root') or '')
@@ -126,6 +171,9 @@ try {{
     $os = Get-CimInstance Win32_OperatingSystem
     $res.ram_total_bytes = [int64]$os.TotalVisibleMemorySize * 1024
     $res.ram_free_bytes = [int64]$os.FreePhysicalMemory * 1024
+}} catch {{}}
+try {{
+    $res.cpu_cores = [int]((Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum)
 }} catch {{}}
 try {{
     $gpuCsv = nvidia-smi -i 0 --query-gpu=name,compute_cap,driver_version,memory.total,memory.free,memory.used --format=csv,noheader,nounits 2>$null
@@ -219,6 +267,23 @@ try:
             info[k] = int(parts[0]) * 1024
     res['ram_total_bytes'] = info.get('MemTotal')
     res['ram_free_bytes'] = info.get('MemAvailable', info.get('MemFree'))
+except OSError:
+    pass
+try:
+    pairs = set()
+    phys = core = None
+    for line in pathlib.Path('/proc/cpuinfo').read_text().splitlines():
+        if not line.strip():
+            if phys is not None and core is not None:
+                pairs.add((phys, core))
+            phys = core = None
+        elif line.startswith('physical id'):
+            phys = line.partition(':')[2].strip()
+        elif line.startswith('core id'):
+            core = line.partition(':')[2].strip()
+    if phys is not None and core is not None:
+        pairs.add((phys, core))
+    res['cpu_cores'] = len(pairs) if pairs else max(2, (os.cpu_count() or 4) // 2)
 except OSError:
     pass
 try:
@@ -464,6 +529,8 @@ def build_template_config(
     drafting,
     vram_reserve_mib,
     ram_headroom_gib,
+    head_cores=None,
+    tail_cores=None,
 ):
     best = recommendation['best']
     head_sm = head_gpu.get('sm') if head_gpu else None
@@ -475,10 +542,16 @@ def build_template_config(
     head_bridge = head_cfg.get('bridge') or ('artifacts/shm-tools/strata_bridge.exe' if tc.current_platform() == 'windows' else 'artifacts/shm-tools/strata_bridge')
     tail_engine = (base_config or {}).get('tail_engine_file') or engine_path_hint(tail_sm, 'tail')
 
+    base = base_config or {}
+    head_pool = int(base.get('head_pool_workers', base.get('pool_workers', recommended_pool_workers(head_cores))))
+    tail_pool = int(base.get('tail_pool_workers', base.get('pool_workers', recommended_pool_workers(tail_cores))))
+    head_pin = float(base.get('head_partial_pin_gib', recommended_partial_pin_gib(best['head']['recommended_ram_gib'], min_gib=4.0, max_gib=16.0)))
+    tail_pin = float(base.get('tail_partial_pin_gib', recommended_partial_pin_gib(best['tail']['recommended_ram_gib'], min_gib=2.0, max_gib=16.0)))
+
     out = {
         'schema_version': 2,
         'backend': model_info['format'],
-        'connection': str(connection_path or (base_config or {}).get('connection') or '.local/connection.json').replace('\\', '/'),
+        'connection': str(connection_path or base.get('connection') or '.local/connection.json').replace('\\', '/'),
         'bridge_port': int(bridge_port),
         'cut': int(best['cut']),
         'context': int(context),
@@ -488,12 +561,21 @@ def build_template_config(
         'ram_headroom_gib': int(ram_headroom_gib),
         'prefill_batch': int(prefill_batch),
         'drafting': drafting,
-        'draft_conf': float((base_config or {}).get('draft_conf', 0.7)),
-        'draft_taps': str((base_config or {}).get('draft_taps', tc.DEFAULT_DRAFT_TAPS)),
+        'spec_width': int(base.get('spec_width', 4 if drafting == 'dflash2' else 1)),
+        'spec_split': bool(base.get('spec_split', False)),
+        'draft_conf': float(base.get('draft_conf', 0.7)),
+        'draft_taps': str(base.get('draft_taps', tc.DEFAULT_DRAFT_TAPS)),
         'head_experts': int(best['head']['gpu_experts']),
         'tail_experts': int(best['tail']['gpu_experts']),
         'head_ram_gib': int(best['head']['recommended_ram_gib']),
         'tail_ram_gib': int(best['tail']['recommended_ram_gib']),
+        'adapt_every': int(base.get('adapt_every', 4)),
+        'adapt_swaps': int(base.get('adapt_swaps', 16)),
+        'head_pcie_frac': float(base.get('head_pcie_frac', 0.25)),
+        'tail_pcie_frac': float(base.get('tail_pcie_frac', 0.20)),
+        'head_partial_pin_gib': head_pin,
+        'tail_partial_pin_gib': tail_pin,
+        'l2_prefetch': bool(base.get('l2_prefetch', True)),
         'tail_engine_file': str(tail_engine).replace('\\', '/'),
         'model': {
             'id': model_info['id'],
@@ -526,6 +608,11 @@ def build_template_config(
             'runtime_dir': str(tail_runtime_dir or tail_cfg.get('runtime_dir') or 'C:/CUDA/bin/x64').replace('\\', '/'),
         },
     }
+    if head_pool == tail_pool:
+        out['pool_workers'] = head_pool
+    else:
+        out['head_pool_workers'] = head_pool
+        out['tail_pool_workers'] = tail_pool
     if bridge_ip:
         out['bridge_ip'] = bridge_ip
     if model_info.get('revision'):
@@ -580,6 +667,14 @@ def print_human_report(report, summary):
         print(f"Tail : tail_experts={t['gpu_experts']} ({t['gpu_experts_gib']:.2f} GiB VRAM, ~{t['projected_ready_free_vram_mib']:.0f} MiB VRAM free at ready) | "
               f"tail_ram_gib={t['recommended_ram_gib']} (needs {t['ram_experts_gib']:.2f} GiB, margin {t['ram_margin_gib']:+.2f} GiB)")
         print(f"GPU expert coverage: {best['total_gpu_experts']} / {h['owned_experts'] + t['owned_experts']} ({best['gpu_expert_pct']}%)")
+        tpl = summary.get('config_template')
+        if tpl:
+            hp = tpl.get('head_pool_workers', tpl.get('pool_workers'))
+            tp = tpl.get('tail_pool_workers', tpl.get('pool_workers'))
+            print(f"Dynamic tuning: pool_workers={hp}/{tp}, adapt={tpl.get('adapt_every')}x{tpl.get('adapt_swaps')}, "
+                  f"pcie_frac={tpl.get('head_pcie_frac')}/{tpl.get('tail_pcie_frac')}, "
+                  f"partial_pin_gib={tpl.get('head_partial_pin_gib')}/{tpl.get('tail_partial_pin_gib')}, "
+                  f"spec_width={tpl.get('spec_width')}, l2_prefetch={tpl.get('l2_prefetch')}")
 
     matrix = summary.get('mode_matrix') or []
     if matrix:
@@ -690,6 +785,8 @@ def main():
     tail_gpu = None
     head_hw = None
     tail_hw = None
+    head_cores = None if args.simulate else local_physical_cores()
+    tail_cores = None
     detected_head_runtime = head_runtime_dir
     detected_tail_runtime = tail_runtime_dir
 
@@ -870,6 +967,8 @@ def main():
                     )
                     raw_remote = tc.remote_exec(connection, script, host_platform=tail_platform, timeout=30)
                     remote = json.loads(raw_remote)
+                    if remote.get('cpu_cores'):
+                        tail_cores = int(remote['cpu_cores'])
                     report.ok('ssh:exec', f"Authenticated to {connection['user']}@{host} ({remote.get('host', '?')}, {tail_platform})")
 
                     # Remote Python
@@ -1073,6 +1172,8 @@ def main():
             drafting=drafting,
             vram_reserve_mib=args.vram_reserve_mib,
             ram_headroom_gib=args.ram_headroom_gib,
+            head_cores=head_cores,
+            tail_cores=tail_cores,
         )
 
     written_config = None

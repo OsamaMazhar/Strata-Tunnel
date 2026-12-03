@@ -162,12 +162,19 @@ class Cluster:
         }
         remote_dir = self.deploy(connection, assets, tail_platform=tail_platform, remote_base=tail['remote_dir'])
         ip = config.get('bridge_ip', connection['host'])
+        spec_width = int(config.get('spec_width', 2 if draft_head else 1)) if draft_head else 1
+        spec_split_flag = []
+        if config.get('spec_split') is True:
+            spec_split_flag = ['--spec-split']
+        elif config.get('spec_split') is False:
+            spec_split_flag = ['--no-spec-split']
         common = [
             '--run-id', self.folder.name, '--ip', ip, '--port', str(port),
             '--cut', str(cut), '--layers', str(layers), '--experts-per-layer', str(experts_per_layer),
             '--row-bytes', str(model['row_bytes']), '--prefill-row-bytes', str(model['prefill_row_bytes']),
-            '--spec-width', '2' if draft_head else '1', '--request-timeout', str(DUAL['TIMEOUT']),
-            '--require-resident-experts', '--prefill-batch', str(prefill_batch), '--resident', *draft_common,
+            '--spec-width', str(spec_width), '--request-timeout', str(DUAL['TIMEOUT']),
+            '--require-resident-experts', '--prefill-batch', str(prefill_batch), '--resident',
+            *spec_split_flag, *draft_common,
         ]
         runs_dir = f"{tail['remote_dir'].rstrip('/')}/resident-runs"
         tail_args = [
@@ -175,7 +182,7 @@ class Cluster:
             *DUAL['stage_options'](
                 tail | {'engine': f'{remote_dir}/{engine_name}', 'bridge': f'{remote_dir}/{bridge_name}',
                         'profile': f'{remote_dir}/profile.bin'},
-                'tail', placement,
+                'tail', placement, resolved=config,
             ),
             '--workload', f'{remote_dir}/model.json', '--output-dir', runs_dir, '--resident-tail',
         ]
@@ -200,7 +207,7 @@ class Cluster:
         self.tail_pid = int(ready.split()[-1])
         args = STAGE['parse_options']([
             'head', *common, *draft_head,
-            *DUAL['stage_options'](head | {'profile': profiles['head'][0]}, 'head', placement),
+            *DUAL['stage_options'](head | {'profile': profiles['head'][0]}, 'head', placement, resolved=config),
             '--workload', str(boot), '--output-dir', str(DUAL['OUTPUT']),
         ])
         print(f'Loading head ({head_name}, layers 0..{cut - 1}) resident stage...', flush=True)
@@ -212,33 +219,80 @@ class Cluster:
         )
 
     def deploy(self, connection, assets, *, tail_platform='windows', remote_base='C:/Strata-Tunnel'):
+        import zipfile
+        import tempfile
+
         digests = {}
         for name, file in assets.items():
             with file.open('rb') as stream:
                 digests[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
         version = hashlib.sha256(''.join(digests.values()).encode('ascii')).hexdigest()[:24]
-        destination = f"{remote_base.rstrip('/')}/resident/{version}"
+        base_clean = remote_base.rstrip('/')
+        destination = f'{base_clean}/resident/{version}'
+        blob_cache = f'{base_clean}/resident/_blobs'
         if tail_platform == 'windows':
             quote = tc.ps_literal
-            tc.remote_exec(connection, f'New-Item -ItemType Directory -Path {quote(destination)} -Force | Out-Null', host_platform='windows')
-            pending = []
+            tc.remote_exec(
+                connection,
+                f'New-Item -ItemType Directory -Path {quote(destination)}, {quote(blob_cache)} -Force | Out-Null',
+                host_platform='windows',
+            )
+            pending_blobs = {}
+            copy_cmds = []
             for name, file in assets.items():
                 path = f'{destination}/{name}'
                 digest = digests[name]
-                check = f"$p={quote(path)}; if ((Test-Path -LiteralPath $p) -and (Get-FileHash -LiteralPath $p).Hash -eq '{digest}') {{'ok'}}"
-                if tc.remote_exec(connection, check, host_platform='windows') != 'ok':
-                    pending.append((name, file, path, digest))
-            if pending:
+                blob = f'{blob_cache}/{digest}'
+                state = tc.remote_exec(
+                    connection,
+                    f"$p={quote(path)}; $b={quote(blob)}; "
+                    f"if ((Test-Path -LiteralPath $p) -and (Get-FileHash -LiteralPath $p).Hash -eq '{digest}') {{ 'dest_ok' }} "
+                    f"elseif ((Test-Path -LiteralPath $b) -and (Get-FileHash -LiteralPath $b).Hash -eq '{digest}') {{ "
+                    f"Copy-Item -LiteralPath $b -Destination $p -Force; 'blob_copied' }} else {{ 'need_upload' }}",
+                    host_platform='windows',
+                )
+                if state == 'need_upload':
+                    pending_blobs.setdefault(digest, (file, blob))
+                    copy_cmds.append((blob, path, digest))
+            if pending_blobs:
                 _, sftp_exe, _, sftp_flags, target = tc.ssh_connection(connection)
-                batch = ''.join(f'put "{file.as_posix()}" "{path}.part"\n' for _, file, path, _ in pending)
-                subprocess.run([str(sftp_exe), *sftp_flags, '-b', '-', target], input=batch,
-                               text=True, encoding='utf-8', capture_output=True, timeout=120, check=True)
-                for _, _, path, digest in pending:
-                    part = quote(path + '.part')
+                with tempfile.TemporaryDirectory() as tmp_zip_dir:
+                    batch_lines = []
+                    unpack_cmds = []
+                    for digest, (file, blob) in pending_blobs.items():
+                        if file.stat().st_size >= 1024 * 1024:
+                            zlocal = Path(tmp_zip_dir) / f'{digest[:16]}.zip'
+                            with zipfile.ZipFile(zlocal, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                                zf.write(file, arcname='payload.bin')
+                            zremote = f'{blob}.zip'
+                            zextract = f'{blob}.unz'
+                            batch_lines.append(f'put "{zlocal.as_posix()}" "{zremote}"\n')
+                            unpack_cmds.append(
+                                f"Remove-Item -LiteralPath {quote(zextract)} -Recurse -Force -ErrorAction SilentlyContinue; "
+                                f"Expand-Archive -LiteralPath {quote(zremote)} -DestinationPath {quote(zextract)} -Force; "
+                                f"Remove-Item -LiteralPath {quote(zremote)} -Force; "
+                                f"$u={quote(zextract + '/payload.bin')}; "
+                                f"if ((Get-FileHash -LiteralPath $u).Hash -ne '{digest}') {{ throw 'Compressed worker checksum failed' }}; "
+                                f"Move-Item -LiteralPath $u -Destination {quote(blob)} -Force; "
+                                f"Remove-Item -LiteralPath {quote(zextract)} -Recurse -Force -ErrorAction SilentlyContinue"
+                            )
+                        else:
+                            part_path = f'{blob}.part'
+                            batch_lines.append(f'put "{file.as_posix()}" "{part_path}"\n')
+                            unpack_cmds.append(
+                                f"if ((Get-FileHash -LiteralPath {quote(part_path)}).Hash -ne '{digest}') "
+                                f"{{ throw 'Worker deployment checksum failed' }}; "
+                                f"Move-Item -LiteralPath {quote(part_path)} -Destination {quote(blob)} -Force"
+                            )
+                    subprocess.run([str(sftp_exe), *sftp_flags, '-b', '-', target], input=''.join(batch_lines),
+                                   text=True, encoding='utf-8', capture_output=True, timeout=180, check=True)
+                    for cmd in unpack_cmds:
+                        tc.remote_exec(connection, cmd, host_platform='windows', timeout=60)
+                for blob, path, digest in copy_cmds:
                     tc.remote_exec(
                         connection,
-                        f"if ((Get-FileHash -LiteralPath {part}).Hash -ne '{digest}') "
-                        f"{{ throw 'Worker deployment checksum failed' }}; Move-Item -LiteralPath {part} -Destination {quote(path)} -Force",
+                        f"Copy-Item -LiteralPath {quote(blob)} -Destination {quote(path)} -Force; "
+                        f"if ((Get-FileHash -LiteralPath {quote(path)}).Hash -ne '{digest}') {{ throw 'Dest checksum failed' }}",
                         host_platform='windows',
                     )
             return destination

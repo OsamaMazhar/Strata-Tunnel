@@ -113,10 +113,23 @@
     if (Number.isFinite(stage.expert_file_bytes)) field(metrics, 'Expert file reads',
       stage.expert_file_bytes === 0 ? '0 B' : number(stage.expert_file_bytes / 2 ** 20, 1) + ' MiB');
     if (Number.isFinite(stage.experts_on_ssd)) field(metrics, 'Experts on SSD', number(stage.experts_on_ssd));
+    if (Number.isFinite(stage.adapt_swaps) && (stage.adapt_swaps > 0 || stage.adapt_rounds > 0)) {
+      const adaptMeta = [];
+      if (Number.isFinite(stage.adapt_rounds)) adaptMeta.push(number(stage.adapt_rounds) + ' rounds');
+      if (Number.isFinite(stage.adapt_ms)) adaptMeta.push(number(stage.adapt_ms, 1) + ' ms');
+      field(metrics, 'Dynamic swaps', number(stage.adapt_swaps) + (adaptMeta.length ? ' (' + adaptMeta.join(' · ') + ')' : ''));
+    }
     if (stage.draft && stage.draft !== 'off' && stage.role === 'head') {
       field(metrics, 'Drafter', ({ dflash2: 'DFlash2', dfly2: 'DFly2', mtp: 'MTP' })[stage.draft] || stage.draft);
-      if (Number.isFinite(stage.drafts_proposed)) field(metrics, 'Drafts accepted',
-        number(stage.drafts_accepted) + ' / ' + number(stage.drafts_proposed));
+      if (Number.isFinite(stage.drafts_proposed)) {
+        const pct = stage.drafts_proposed > 0 ? ' (' + number(100 * stage.drafts_accepted / stage.drafts_proposed, 1) + '%)' : '';
+        field(metrics, 'Drafts accepted', number(stage.drafts_accepted) + ' / ' + number(stage.drafts_proposed) + pct);
+      }
+      const tokPerWin = Number.isFinite(stage.tokens_per_window)
+        ? stage.tokens_per_window
+        : (Number.isFinite(stage.draft_windows) && stage.draft_windows > 0 && Number.isFinite(stage.drafts_accepted)
+            ? (stage.draft_windows + stage.drafts_accepted) / stage.draft_windows : NaN);
+      if (Number.isFinite(tokPerWin)) field(metrics, 'Window yield', number(tokPerWin, 2) + ' tok/win');
     }
     section.append(metrics);
     return section;

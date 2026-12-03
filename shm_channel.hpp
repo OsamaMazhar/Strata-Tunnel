@@ -52,7 +52,7 @@ inline void validate(const Header& header, size_t room) {
         ((header.kind == Kind::window && header.bytes > sizeof(Window)) || (header.kind == Kind::verdict && header.bytes >= sizeof(Verdict)));
     const bool prompt = header.input > 0 && header.input <= static_cast<int32_t>(max_prefill) &&
         ((header.kind == Kind::prefill && header.bytes > static_cast<uint32_t>(header.input) * sizeof(int32_t)) ||
-         (header.kind == Kind::prefilled && header.bytes == 0));
+         (header.kind == Kind::prefilled && header.bytes <= capacity));
     const bool control = header.input == -1 &&
         ((header.kind == Kind::begin && header.bytes <= max_vision_grid_bytes) ||
          ((header.kind == Kind::begun || header.kind == Kind::checkpoint || header.kind == Kind::checkpointed) && header.bytes == 0) ||

@@ -1051,13 +1051,56 @@ def resolve_tunnel_config(raw_config, *, base_dir=None, overrides=None):
     config['drafting'] = str(config.get('drafting', 'off'))
     config['draft_conf'] = float(config.get('draft_conf', 0.7))
     config['draft_taps'] = str(config.get('draft_taps', DEFAULT_DRAFT_TAPS))
+    config['spec_width'] = int(config.get('spec_width', 2 if config['drafting'] == 'dflash2' else 1))
+    spec_split = config.get('spec_split')
+    if spec_split is not None:
+        spec_split = bool(spec_split)
+    config['spec_split'] = spec_split
+
+    # Per-host dynamic expert scheduling, PCIe DMA share, CPU thread pool, and v0.2.24 switches
+    pool_default = int(config.get('pool_workers', 2))
+    config['pool_workers'] = pool_default
+    config['head_pool_workers'] = int(config.get('head_pool_workers', head.get('pool_workers', pool_default)))
+    config['tail_pool_workers'] = int(config.get('tail_pool_workers', tail.get('pool_workers', pool_default)))
+    adapt_every_default = int(config.get('adapt_every', 0))
+    adapt_swaps_default = int(config.get('adapt_swaps', 64 if adapt_every_default > 0 else 0))
+    config['adapt_every'] = adapt_every_default
+    config['adapt_swaps'] = adapt_swaps_default
+    config['head_adapt_every'] = int(config.get('head_adapt_every', head.get('adapt_every', adapt_every_default)))
+    config['tail_adapt_every'] = int(config.get('tail_adapt_every', tail.get('adapt_every', adapt_every_default)))
+    config['head_adapt_swaps'] = int(config.get('head_adapt_swaps', head.get('adapt_swaps', adapt_swaps_default)))
+    config['tail_adapt_swaps'] = int(config.get('tail_adapt_swaps', tail.get('adapt_swaps', adapt_swaps_default)))
+    pcie_default = float(config.get('pcie_frac', 0.0))
+    config['pcie_frac'] = pcie_default
+    config['head_pcie_frac'] = float(config.get('head_pcie_frac', head.get('pcie_frac', pcie_default)))
+    config['tail_pcie_frac'] = float(config.get('tail_pcie_frac', tail.get('pcie_frac', pcie_default)))
+    config['head_partial_pin_gib'] = float(config.get('head_partial_pin_gib', head.get('partial_pin_gib', 0.0)))
+    config['tail_partial_pin_gib'] = float(config.get('tail_partial_pin_gib', tail.get('partial_pin_gib', 0.0)))
+    config['deterministic'] = bool(config.get('deterministic', False))
+    config['l2_prefetch'] = bool(config.get('l2_prefetch', False))
 
     if config['drafting'] not in ('off', 'dflash2'):
         raise ValueError('Resident drafting must be off or dflash2')
     if not 0.0 <= config['draft_conf'] <= 1.0:
         raise ValueError('draft_conf must be between 0 and 1')
+    if config['drafting'] == 'dflash2' and not 2 <= config['spec_width'] <= 8:
+        raise ValueError('spec_width must be between 2 and 8 when drafting is dflash2')
+    if config['drafting'] == 'off':
+        config['spec_width'] = 1
     if not (config['prefill_batch'] == 0 or 2 <= config['prefill_batch'] <= MAX_PREFILL_BATCH):
         raise ValueError(f'prefill_batch must be 0 or between 2 and {MAX_PREFILL_BATCH}')
+    for key in ('head_pool_workers', 'tail_pool_workers'):
+        if not 1 <= config[key] <= 128:
+            raise ValueError(f'{key} must be between 1 and 128')
+    for key in ('head_adapt_every', 'tail_adapt_every', 'head_adapt_swaps', 'tail_adapt_swaps'):
+        if config[key] < 0 or config[key] > 4096:
+            raise ValueError(f'{key} must be between 0 and 4096')
+    for key in ('head_pcie_frac', 'tail_pcie_frac'):
+        if not 0.0 <= config[key] <= 1.0:
+            raise ValueError(f'{key} must be between 0 and 1')
+    for key in ('head_partial_pin_gib', 'tail_partial_pin_gib'):
+        if not 0.0 <= config[key] <= 512.0:
+            raise ValueError(f'{key} must be between 0 and 512')
 
     # Resolve placement for head & tail (lifting the old 2600 expert ceiling!)
     wide = config['prefill_batch'] > 512 or config['drafting'] == 'dflash2'
