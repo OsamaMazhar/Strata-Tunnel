@@ -168,7 +168,8 @@ def remote_ps_command(code):
 
 
 def remote_sh_command(code):
-    return ['sh', '-lc', code]
+    # OpenSSH joins remote arguments into one shell command. Quote the script as one word.
+    return ['sh', '-lc', sh_literal(code)]
 
 
 def remote_exec(connection, code, *, host_platform='windows', timeout=15):
@@ -1007,6 +1008,9 @@ def resolve_tunnel_config(raw_config, *, base_dir=None, overrides=None):
     head['platform'] = normalize_platform(head.get('platform'), default=current_platform())
     tail['platform'] = normalize_platform(tail.get('platform'), default='windows')
     tail.setdefault('remote_dir', 'C:/Strata-Tunnel' if tail['platform'] == 'windows' else '/tmp/strata-tunnel')
+    if config.get('tail_bridge_file'):
+        config['tail_bridge_file'] = str(resolve_path(config['tail_bridge_file'], base_dir))
+
 
     model_cfg = dict(config.get('model') or {})
     if 'model' not in config:

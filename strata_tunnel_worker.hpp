@@ -509,7 +509,7 @@ public:
         size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
             std::printf("SHM_VRAM %zu %zu\n", free_bytes, total_bytes);
-        std::printf("SHM_READY %s %lu %u %u %u\n", role, GetCurrentProcessId(), begin(), end(), bytes_); std::fflush(stdout);
+        std::printf("SHM_READY %s %lu %u %u %u\n", role, process_id(), begin(), end(), bytes_); std::fflush(stdout);
     }
     void report(const std::vector<uint64_t>& read_bytes) const {
         const char* role = head_ ? "head" : "tail";
@@ -520,7 +520,7 @@ public:
         std::printf("SHM_FILE_BYTES");
         for (const uint64_t bytes : read_bytes) std::printf(" %llu", static_cast<unsigned long long>(bytes));
         std::printf("\n");
-        std::printf("SHM_DONE %s %lu %u %u %u %u %llu\n", role, GetCurrentProcessId(), begin(), end(),
+        std::printf("SHM_DONE %s %lu %u %u %u %u %llu\n", role, process_id(), begin(), end(),
                     static_cast<unsigned>(std::count(seen_.begin(), seen_.end(), uint8_t{1})), steps_,
                     static_cast<unsigned long long>(steps_ - resident_reused_ - prefill_rows_ - resident_verified_) * bytes_ + prefill_bytes_ + resident_window_bytes_);
         std::fflush(stdout);
@@ -778,7 +778,7 @@ public:
                 finish_head();
             } else {
                 char raw[max_vision_grid_bytes]{};
-                const auto begin = rx_.receive(raw, sizeof raw, INFINITE);
+                const auto begin = rx_.receive(raw, sizeof raw, no_timeout);
                 adapt.flush();
                 require(begin.cut == cut_ && (begin.kind == Kind::begin || begin.kind == Kind::shutdown),
                         "Wrong resident request boundary");
