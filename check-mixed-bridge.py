@@ -76,7 +76,7 @@ if __name__ == '__main__':
     parser.add_argument('--head', required=True, help='SSH host of the Windows head')
     parser.add_argument('--tail', required=True, help='SSH host of the Linux tail')
     parser.add_argument('--tail-ip', required=True, help='LAN IPv4 address of the Linux tail')
-    parser.add_argument('--head-bin', default=r'$env:USERPROFILE\Strata-Tunnel\build', help='Windows bridge build directory')
+    parser.add_argument('--head-bin', default=r'$env:USERPROFILE\Strata-Tunnel\build-bridge', help='Windows bridge build directory')
     parser.add_argument('--tail-bin', default='~/Strata-Tunnel/build-linux', help='Linux bridge build directory')
     args = parser.parse_args()
     TAIL, HEAD, TAIL_BIN, HEAD_BIN = args.tail, args.head, args.tail_bin, args.head_bin
