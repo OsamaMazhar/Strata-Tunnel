@@ -165,6 +165,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--port', type=int, default=8080, help='loopback upstream port for the existing LAN bridge')
+    parser.add_argument('--host', default='127.0.0.1', help='listen address (a non-loopback address requires --api-key-file)')
+    parser.add_argument('--api-key-file', type=Path, help='file holding the API key that /v1/* requires (Bearer or x-api-key)')
     parser.add_argument('--cut', type=int, help='first layer assigned to the tail host, overriding the config')
     parser.add_argument('--context', type=int, help='maximum context length in tokens, overriding the config')
     parser.add_argument('--kv-format', help='KV cache format (e.g. k8v4, q8_0, f16), overriding the config')
@@ -196,6 +198,9 @@ def main():
         parser.add_argument(f'--{role}-pcie-frac', type=float, help=f'PCIe DMA expert miss share on {role} (0..1)')
         parser.add_argument(f'--{role}-partial-pin-gib', type=float, help=f'CUDA-registered hot RAM prefix GiB on {role}')
     args = parser.parse_args()
+    api_key = args.api_key_file.read_text(encoding='utf-8').strip() if args.api_key_file else ''
+    if args.host not in ('127.0.0.1', 'localhost', '::1') and not api_key:
+        parser.error('--host other than loopback requires --api-key-file')
 
     config_path = args.config.resolve()
     raw_config = tc.read_json(config_path)
@@ -305,9 +310,10 @@ def main():
             service.max_queue = 1
             service.gpu_index = 0
             service.terminal_topology_mode = f'two hosts, {cut}/{layers - cut} split'
-            httpd = serve(service, host='127.0.0.1', port=args.port)
+            service.api_key = api_key
+            httpd = serve(service, host=args.host, port=args.port)
             state('ready', head_pid=cluster.head.pid, tail_pid=cluster.tail_pid)
-            print(f'Dual API ready at http://127.0.0.1:{httpd.server_address[1]}/v1', flush=True)
+            print(f'Dual API ready at http://{args.host}:{httpd.server_address[1]}/v1', flush=True)
             while cluster.alive() and not marker.exists():
                 time.sleep(0.5)
             if not marker.exists():
