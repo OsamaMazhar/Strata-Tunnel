@@ -1,0 +1,31 @@
+diff --git a/engine/cmake/backends/cuda.cmake b/engine/cmake/backends/cuda.cmake
+index 62a1a46..dd519c9 100644
+--- a/engine/cmake/backends/cuda.cmake
++++ b/engine/cmake/backends/cuda.cmake
+@@ -133,7 +133,15 @@ macro(strata_cuda_pf_own)
+     target_link_libraries(strata_pf_fp4 PUBLIC strata_quant ${_strata_gpu_runtime_target})
+     target_link_libraries(strata_kernels PUBLIC strata_pf_fp4)
+     add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
+-                src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
++                src/prefill/moe_fused_iq_q36.cu)
++    # Pascal tunnel tail: link an external llama.cpp MMQ library (Strata 0.2.15 strata_mmq + its ggml) instead of mmq_absent.cpp
++    set(STRATA_EXTERNAL_MMQ_LIBS "" CACHE STRING "static libs providing strata::prefill::mmq (empty: mmq_absent.cpp)")
++    if(STRATA_EXTERNAL_MMQ_LIBS)
++      target_link_libraries(strata_pf_own PUBLIC ${STRATA_EXTERNAL_MMQ_LIBS})
++      message(STATUS "Strata: external MMQ prompt kernels: ${STRATA_EXTERNAL_MMQ_LIBS}")
++    else()
++      target_sources(strata_pf_own PRIVATE src/prefill/mmq_absent.cpp)
++    endif()
+     target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+     target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+     if(MSVC)
+@@ -150,6 +158,9 @@ macro(strata_cuda_pf_own)
+     endif()
+     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
+     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
++    if(STRATA_EXTERNAL_MMQ_LIBS)
++      target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1)
++    endif()
+     set(_strata_pf_tests_lib strata_pf_own)
+     message(STATUS "Strata: Strata's own prompt kernels and the FP16 path")
+ endmacro()
