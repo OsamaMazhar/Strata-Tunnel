@@ -1,0 +1,16 @@
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 5896caa..6fc29c2 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -6829,7 +6829,10 @@ __device__ __forceinline__ int nib_mask(uint32_t n) {
+     const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
+     return (int) ((b << 8) - b);
+ }
+-template<int TY, int SG> struct DotG;
++// pascal-build: formats without a grid specialization (Q8_0, Q5_1, K-quants, ...) fall back to Fmt<TY>::dot, the
++// per-entry dot the non-fused kernels use, so native_gu_fused_kernel<8/10..14/40> instantiates (bitwise the same dot).
++template<int TY, int SG> struct DotG { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1,
++                                       int kbx, int iqs, const void*) { return Fmt<TY>::dot(vbq, bq8_1, kbx, iqs); } };
+ template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
+                                                       const uint64_t* grid) {
+     const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
