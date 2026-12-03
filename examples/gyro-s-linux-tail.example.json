@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "backend": "strata-pack",
+  "connection": ".local/connection.json",
+  "bridge_port": 55009,
+  "cut": 28,
+  "context": 131072,
+  "kv_format": "int8",
+  "kv_resident": 0,
+  "vram_reserve_mib": 512,
+  "ram_headroom_gib": 2,
+  "prefill_batch": 512,
+  "drafting": "off",
+  "deterministic": true,
+  "adapt_every": 0,
+  "head_experts": 6800,
+  "tail_experts": 1900,
+  "head_ram_gib": 8,
+  "tail_ram_gib": 9,
+  "head_pool_workers": 4,
+  "tail_pool_workers": 3,
+  "tail_engine_file": "artifacts/linux-tail/strata",
+  "tail_bridge_file": "artifacts/linux-tail/strata_bridge",
+  "model": {
+    "id": "qwen3.8-flash-next-gyro-s",
+    "format": "strata-pack",
+    "layers": 48,
+    "experts_per_layer": 512,
+    "hc": 4,
+    "n_embd": 2560,
+    "ple": {
+      "enabled": true,
+      "verify": "none",
+      "io": "direct"
+    }
+  },
+  "head": {
+    "name": "RTX 3060",
+    "platform": "windows",
+    "model_root": "D:/Models/Qwen3.8-Flash-Next-Gyro-S",
+    "engine": "build/strata.exe",
+    "bridge": "build-bridge/strata_bridge.exe",
+    "runtime_dir": "C:/CUDA-12.9/bin",
+    "profile": "upstream/terminal/data/expert-profile.bin"
+  },
+  "tail": {
+    "name": "GTX 1060",
+    "platform": "linux",
+    "python": "/usr/bin/python3.10",
+    "remote_dir": "/opt/strata-tunnel",
+    "model_root": "/models/Qwen3.8-Flash-Next-Gyro-S",
+    "runtime_dir": "/usr/local/cuda-12.2/lib64"
+  }
+}
