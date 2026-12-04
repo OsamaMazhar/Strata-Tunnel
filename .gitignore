@@ -8,3 +8,6 @@ __pycache__/
 *.pack
 *.exe
 *.dll
+/build/
+/build-*/
+/build-deps/
