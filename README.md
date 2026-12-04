@@ -54,7 +54,7 @@ python tunnel-doctor.py --simulate --quant q4_k_xl --head-vram-gib 22.5 --head-r
 
 首次部署先核对两端软硬件、SSH/SFTP、模型文件和内网端口。从第三台机器使用 OMP、Agent 或监控时，按部署指南单独开放主机端口。 [双机部署指南](docs/deployment.md)
 
-Windows 主机 + Linux GTX 10 系（Pascal）从机 / Windows head with a Linux Pascal tail (RTX 3060 + GTX 1060, Gyro-S, OpenAI API): [step-by-step notebook](docs/linux-pascal-tail.ipynb)
+Windows 主机 + Linux GTX 10 系（Pascal）从机 / Windows head with a Linux Pascal tail (RTX 3060 + GTX 1060, Gyro-S, OpenAI API): [step-by-step guide](docs/linux-pascal-tail.md) ([notebook](docs/linux-pascal-tail.ipynb))
 
 ### 构建和准备文件
 
