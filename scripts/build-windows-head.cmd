@@ -44,7 +44,8 @@ git -C upstream apply --recount --reverse --check "%REPO%\patches\strata-v0.2.24
 )
 
 echo == Strata v0.2.24 tunnel worker, sm_%ARCH%
-set "CL=/DSTRATA_TUNNEL_WORKER /I%REPO%"
+rem quoted so a checkout path with spaces (e.g. C:\Users\First Last) stays one include directory
+set CL=/DSTRATA_TUNNEL_WORKER "/I%REPO%"
 cmake -S upstream\engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF ^
   -DSTRATA_BUILD_POLY=OFF -DSTRATA_NATIVE_EXPERTS=ON -DCMAKE_CUDA_ARCHITECTURES=%ARCH% ^
   "-DCMAKE_PROJECT_INCLUDE=%REPO%\tunnel-worker-build.cmake" "-DCMAKE_CUDA_COMPILER=%CUDA_DIR%\bin\nvcc.exe" || goto fail
