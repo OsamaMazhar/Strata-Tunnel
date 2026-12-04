@@ -47,7 +47,7 @@
     "name": "GTX 1060",
     "platform": "linux",
     "python": "/usr/bin/python3.10",
-    "remote_dir": "/opt/strata-tunnel",
+    "remote_dir": "/home/<TAIL_USER>/strata-tunnel-run",
     "model_root": "/models/Qwen3.8-Flash-Next-Gyro-S",
     "runtime_dir": "/usr/local/cuda-12.2/lib64"
   }
