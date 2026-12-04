@@ -12,7 +12,7 @@ This notebook rebuilds a two-PC Strata-Tunnel setup from scratch:
 
 The model is **Qwen3.8-Flash-Next Gyro-S** (TQ1_0 GGUF, 58.5 GB: 48 layers × 512 experts). It does not fit either PC, but it fits both together with **every expert resident** in VRAM or pinned RAM, so nothing is read from disk while generating. The head serves an OpenAI-compatible API.
 
-**Result:** a 125K-token prompt prefills at **180 tok/s** (11.6 min) and decodes at **15 tok/s**. Full numbers are in [Benchmarks](#benchmarks).
+**Result:** a 125K-token prompt prefills at **180 tok/s** (11.6 min). Generation runs at about **12 tok/s** on long answers and **10–11 tok/s** through the OpenAI-compatible API in real coding sessions; short one-sentence benchmark answers reach 15–16 tok/s. Full numbers are in [Benchmarks](#benchmarks).
 
 What this branch adds to Strata-Tunnel:
 
@@ -316,7 +316,7 @@ Then a short benchmark. The first run deploys the tail stage and loads both halv
 ```
 
 **A healthy run looks like:**
-- `BENCH ctx=131072 prompt=2099 prefill=~170 tok/s ... decode=~15 tok/s ... file_bytes=0`. `file_bytes=0` means every expert is resident.
+- `BENCH ctx=131072 prompt=2099 prefill=~170 tok/s ... decode=~13–16 tok/s ... file_bytes=0` (a one-sentence answer; long answers run at about 12 tok/s). `file_bytes=0` means every expert is resident.
 - A one-sentence summary after `TEXT:`.
 
 **On the tail,** the newest `~/strata-tunnel-run/resident-runs/*/tail/worker.log`:
@@ -397,7 +397,7 @@ Raw TCP on gigabit: 120 MB/s head → tail, 80 MB/s tail → head, 0.24 ms media
 
 ¹ From a follow-up 128K run in which 27 layers measured 181.7 / 14.8. Where two head VRAM sizes were tried for one layer count, the faster result is shown.
 
-**Final config** (`examples/gyro-s-linux-tail.example.json`: 128K context, cut 28, 6800/1900 VRAM experts):
+**Final config** (`examples/gyro-s-linux-tail.example.json`: 128K context, cut 28, 6800/1900 VRAM experts), short answers (43–64 generated tokens):
 
 | Prompt | Prefill | Decode |
 |---|---|---|
@@ -405,6 +405,16 @@ Raw TCP on gigabit: 120 MB/s head → tail, 80 MB/s tail → head, 0.24 ms media
 | 125,053 tokens | **180.4 tok/s (11.6 min)** | **14.9 tok/s** |
 
 The model loads in about 28 s.
+
+**Generation speed on long answers and in real use** (same config). Generation slows over a long reply, and the API server costs about 15% more:
+
+| Test | Generation |
+|---|---|
+| `bench-tunnel.py` path, 1,024-token answer, 74-token prompt | 12.4 tok/s |
+| Same prompt and length through the OpenAI-compatible API | 10.5 tok/s |
+| Pi coding-agent session, 7K–46K context, 30,811 tokens over 23 requests | 9.5–10.5 tok/s |
+
+In that session 96–99% of each prompt came from the server's prompt cache, and new prompt tokens were prefilled at 185–195 tok/s. The short-answer benchmark also varies between runs: the same 2,099-token test gave 15.9 tok/s on one day and 13.1 tok/s on another.
 
 ## Troubleshooting
 
